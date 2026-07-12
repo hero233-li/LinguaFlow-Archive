@@ -42,6 +42,8 @@ type PdfCaptureSession = {
   sections: Map<string, PdfCapturedSection>
   coveredFloors: Set<number>
   expectedFloorCount?: number
+  scrollWindows: Array<{ step: number; scrollTop: number; mountedFloorNumbers: number[]; newlyCapturedFloorNumbers: number[]; allCapturedFloorNumbers: number[] }>
+  unexpandedReplyNotices: Array<{ floorNumber: number | null; label: string; reason: string }>
 }
 type PdfOwnershipType = 'floor-author' | 'floor-metadata' | 'floor-content' | 'floor-image' |
   'reply-author' | 'reply-metadata' | 'reply-content' | 'reply-image'
@@ -2909,17 +2911,17 @@ async function traversePagePdfScrollTarget(
   signal: AbortSignal,
 ) {
   target.scrollTop = 0
-  await waitForPdfDelay(260)
-  capturePagePdfSections(captureSession)
   let expandedControls = initialExpanded
   let loadSteps = initialSteps
+  await waitForPdfDelay(260)
+  capturePagePdfSections(captureSession, loadSteps)
   let stableBottomPasses = 0
 
   let unchangedFloorPasses = 0
   let previousFloorCount = captureSession.sections.size
   let previousLastFloor = getLastCapturedFloor(captureSession)
   while (!signal.aborted && Date.now() < deadline && loadSteps < 30) {
-    capturePagePdfSections(captureSession)
+    capturePagePdfSections(captureSession, loadSteps)
     const expandedThisPass = expandComments ? expandVisiblePdfCommentControls(80) : 0
     expandedControls += expandedThisPass
     if (expandedThisPass > 0) await waitForPdfDelay(520)
@@ -2935,7 +2937,7 @@ async function traversePagePdfScrollTarget(
       target.scrollTop = next
       stableBottomPasses = 0
       await waitForPdfDelay(260)
-      capturePagePdfSections(captureSession)
+      capturePagePdfSections(captureSession, loadSteps)
     } else {
       await waitForPdfDelay(expandedThisPass > 0 ? 650 : 420)
       const nextMaximum = Math.max(0, target.scrollHeight - Math.max(320, target.clientHeight || viewport))
@@ -3174,6 +3176,7 @@ async function expandAllNestedRepliesForPdf(
           clickTarget.scrollIntoView({ block: 'center', behavior: 'instant' })
           await waitForPdfDelay(120)
           const beforeReplyCount = floorRoot ? countTiebaReplyItems(floorRoot) : countTiebaReplyItems(document)
+          const beforeFingerprints = floorRoot ? collectTiebaReplyFingerprints(floorRoot) : new Set<string>()
           clickTarget.click()
           clickedThisRound += 1
           let attempts = 1
@@ -3183,6 +3186,7 @@ async function expandAllNestedRepliesForPdf(
             candidate,
             buttonText,
             beforeReplyCount,
+            beforeFingerprints,
             Math.min(5_000, Math.max(0, deadline - Date.now())),
             signal,
           )
@@ -3195,6 +3199,7 @@ async function expandAllNestedRepliesForPdf(
               candidate,
               buttonText,
               beforeReplyCount,
+              beforeFingerprints,
               Math.min(5_000, Math.max(0, deadline - Date.now())),
               signal,
             )
@@ -3216,6 +3221,13 @@ async function expandAllNestedRepliesForPdf(
             timeout: change.timeout,
             expandableButtonRemaining: remainingForFloor,
           })
+          if (!change.success) {
+            captureSession.unexpandedReplyNotices.push({
+              floorNumber,
+              label: buttonText,
+              reason: signal.aborted ? 'timeout-aborted' : 'click-no-new-replies',
+            })
+          }
           console.info('[DeepSeek PDF] nested reply expansion', {
             actionKey,
             floorNumber,
@@ -3226,6 +3238,8 @@ async function expandAllNestedRepliesForPdf(
             clickTargetTag: clickTarget.tagName,
             clickTargetClass: clickTarget.className?.toString() ?? '',
             clickDispatched: true,
+            addedReplyCount: change.addedFingerprints.length,
+            addedFingerprints: change.addedFingerprints,
             buttonStillExists: candidate.isConnected,
             success: change.success,
             failureReason: change.success ? '' : signal.aborted ? 'aborted' : 'reply-count-not-increased',
@@ -3278,12 +3292,21 @@ function findTiebaNestedExpandButtons(
     'button', '[role="button"]', '[onclick]', 'a:not([href])',
     '[class*="expand" i]', '[class*="more" i]',
   ].join(',')
-  return Array.from(root.querySelectorAll<HTMLElement>(selectors))
+  const candidateSet = new Set(Array.from(root.querySelectorAll<HTMLElement>(selectors)))
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
+  let textNode: Node | null
+  while ((textNode = walker.nextNode())) {
+    const label = (textNode.nodeValue ?? '').replace(/\s+/g, ' ').trim()
+    if (!isTiebaNestedExpandLabel(label)) continue
+    const parent = textNode.parentElement
+    if (!parent) continue
+    candidateSet.add(parent)
+  }
+  return Array.from(candidateSet)
     .filter((element) => {
       if (processed.has(element)) return false
       const label = normalizeTiebaExpandLabel(element)
       if (!isTiebaNestedExpandLabel(label)) return false
-      if (!findTiebaFloorRootForElement(element)) return false
       return !visibleOnly || isPdfElementVisible(element)
     })
 }
@@ -3355,6 +3378,7 @@ async function waitForTiebaReplyExpansionChange(
   button: HTMLElement,
   previousLabel: string,
   beforeCount: number,
+  beforeFingerprints: Set<string>,
   timeoutMs: number,
   signal: AbortSignal,
 ) {
@@ -3368,20 +3392,23 @@ async function waitForTiebaReplyExpansionChange(
   observer.observe(observeRoot, { childList: true, subtree: true, characterData: true, attributes: true })
   const started = Date.now()
   let afterReplyCount = beforeCount
+  let addedFingerprints: string[] = []
   try {
     while (Date.now() - started < timeoutMs && !signal.aborted) {
       await waitForPdfDelay(120)
       afterReplyCount = floorRoot ? countTiebaReplyItems(floorRoot) : countTiebaReplyItems(document)
-      const buttonChanged = !button.isConnected || normalizeTiebaExpandLabel(button) !== previousLabel || !isPdfElementVisible(button)
-      const countIncreased = afterReplyCount > beforeCount
-      if ((countIncreased || buttonChanged) && Date.now() - lastMutationAt >= 800) {
-        return { afterReplyCount, success: true, timeout: false }
+      const afterFingerprints = floorRoot ? collectTiebaReplyFingerprints(floorRoot) : new Set<string>()
+      addedFingerprints = Array.from(afterFingerprints).filter((fingerprint) => !beforeFingerprints.has(fingerprint))
+      if (!button.isConnected || normalizeTiebaExpandLabel(button) !== previousLabel) changed = true
+      const countIncreased = addedFingerprints.length > 0
+      if (countIncreased && Date.now() - lastMutationAt >= 800) {
+        return { afterReplyCount, addedFingerprints, success: true, timeout: false }
       }
-      if (changed && Date.now() - lastMutationAt >= 800 && (countIncreased || buttonChanged)) {
-        return { afterReplyCount, success: true, timeout: false }
+      if (changed && Date.now() - lastMutationAt >= 800 && countIncreased) {
+        return { afterReplyCount, addedFingerprints, success: true, timeout: false }
       }
     }
-    return { afterReplyCount, success: false, timeout: !signal.aborted }
+    return { afterReplyCount, addedFingerprints, success: false, timeout: !signal.aborted }
   } finally {
     observer.disconnect()
   }
@@ -3415,34 +3442,53 @@ function countTiebaReplyItems(root: ParentNode) {
   ).length
 }
 
+function collectTiebaReplyFingerprints(root: HTMLElement) {
+  const fingerprints = new Set<string>()
+  const items = findTiebaReplyElements(root, null, null)
+  items.forEach((item) => {
+    const author = findTiebaPrintAuthor(item, '', '')
+    const date = findTiebaPrintTime(item)
+    const avatar = findTiebaPrintAvatar(item)
+    const text = normalizeTiebaKeyText(item.textContent ?? '')
+    const image = avatar?.currentSrc || avatar?.src || ''
+    const id = getTiebaSourceId(item, 'reply')
+    fingerprints.add(id || `${author}|${text}|${date}|${image}`)
+  })
+  return fingerprints
+}
+
 function createPdfCaptureSession(): PdfCaptureSession {
   return {
     tieba: /(?:^|\.)tieba\.baidu\.com$/i.test(location.hostname),
     sections: new Map<string, PdfCapturedSection>(),
     coveredFloors: new Set<number>(),
+    scrollWindows: [],
+    unexpandedReplyNotices: [],
   }
 }
 
-function capturePagePdfSections(session: PdfCaptureSession) {
-  if (!session.tieba) return
+function capturePagePdfSections(session: PdfCaptureSession, step = -1) {
+  if (!session.tieba) return []
   const root = document.querySelector<HTMLElement>('main, [role="main"]') ?? document.body
-  if (!root) return
+  if (!root) return []
   session.expectedFloorCount ??= readTiebaExpectedFloorCount(root)
   captureTiebaPdfHeader(session, root)
-  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT)
-  const floorPattern = /第\s*(\d{1,6})\s*楼/g
-  let textNode: Node | null
-  let visited = 0
-  while ((textNode = walker.nextNode()) && visited < 12_000) {
-    visited += 1
-    const text = textNode.nodeValue ?? ''
-    floorPattern.lastIndex = 0
-    const match = floorPattern.exec(text)
-    if (!match) continue
-    const floor = Number(match[1])
+  const floorMarkers = Array.from(root.querySelectorAll<HTMLElement>('*')).filter((element) =>
+    /^第\s*\d{1,6}\s*楼$/.test((element.textContent ?? '').replace(/\s+/g, ' ').trim()) &&
+    element.children.length === 0,
+  )
+  const mountedFloorNumbers: number[] = []
+  const newlyCapturedFloorNumbers: number[] = []
+  const seenRoots = new Set<HTMLElement>()
+  for (const marker of floorMarkers) {
+    const match = /第\s*(\d{1,6})\s*楼/.exec(marker.textContent ?? '')
+    const floor = match ? Number(match[1]) : NaN
     if (!Number.isFinite(floor) || floor < 1) continue
-    const container = findTiebaFloorContainer(textNode.parentElement, root, floor)
+    const container = findTiebaFloorContainer(marker, root, floor)
     if (!container) continue
+    if (seenRoots.has(container)) continue
+    seenRoots.add(container)
+    mountedFloorNumbers.push(floor)
     const rect = container.getBoundingClientRect()
     if (rect.width < 240 || rect.height < 24) continue
     const printSection = createStaticPdfSection(container, floor)
@@ -3455,9 +3501,32 @@ function capturePagePdfSections(session: PdfCaptureSession) {
       const nextLength = Number(printSection.dataset.pdfContentLength ?? 0)
       if (nextReplies < previousReplies || (nextReplies === previousReplies && nextLength <= previousLength)) continue
     }
+    if (!previous) newlyCapturedFloorNumbers.push(floor)
     session.sections.set(`floor:${floor}`, { key: `floor:${floor}`, order: floor, node: printSection })
     session.coveredFloors.add(floor)
   }
+  const allCapturedFloorNumbers = getCapturedFloorNumbers(session)
+  if (step >= 0) {
+    session.scrollWindows.push({ step, scrollTop: window.scrollY, mountedFloorNumbers, newlyCapturedFloorNumbers, allCapturedFloorNumbers })
+    console.info('[PDF Export] capture-window', {
+      step,
+      scrollTop: window.scrollY,
+      mountedFloorNumbers,
+      newlyCapturedFloorNumbers,
+      allCapturedFloorNumbers,
+      firstMountedFloor: mountedFloorNumbers[0] ?? null,
+      lastMountedFloor: mountedFloorNumbers.at(-1) ?? null,
+    })
+  }
+  return mountedFloorNumbers
+}
+
+function getCapturedFloorNumbers(session: PdfCaptureSession) {
+  return Array.from(session.sections.keys())
+    .filter((key) => key.startsWith('floor:'))
+    .map((key) => Number(key.slice(6)))
+    .filter(Number.isFinite)
+    .sort((left, right) => left - right)
 }
 
 function readTiebaExpectedFloorCount(root: HTMLElement) {
@@ -4115,6 +4184,9 @@ function logPagePdfDiagnostics(session: PdfCaptureSession) {
     floorIds,
     duplicateFloorIds,
     missingFloorIds: '未根据楼层号跳跃推断；只看楼主模式允许编号不连续',
+    capturedFloorNumbers: getCapturedFloorNumbers(session),
+    scrollWindows: session.scrollWindows,
+    unexpandedReplyNotices: session.unexpandedReplyNotices,
   })
   console.table(floorNodes.map((element, index) => {
     const rect = element.getBoundingClientRect()
@@ -4715,7 +4787,16 @@ function createPagePdfPrintRoot(captureSession: PdfCaptureSession) {
     documentNode.className = 'deepseek-pdf-static-document'
     Array.from(captureSession.sections.values())
       .sort((left, right) => left.order - right.order)
-      .forEach((section) => documentNode.appendChild(section.node))
+      .forEach((section) => {
+        const notice = captureSession.unexpandedReplyNotices.find((item) => item.floorNumber === section.order)
+        if (notice) {
+          const element = document.createElement('div')
+          element.className = 'print-unexpanded-notice'
+          element.textContent = `【${notice.label} 未能展开，本次 PDF 内容可能不完整】`
+          section.node.appendChild(element)
+        }
+        documentNode.appendChild(section.node)
+      })
     root.appendChild(documentNode)
     document.body.appendChild(root)
     return

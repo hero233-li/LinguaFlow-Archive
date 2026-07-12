@@ -2870,7 +2870,7 @@ async function loadLongPageForPdf(
   captureSession: PdfCaptureSession,
   signal: AbortSignal,
 ) {
-  const deadline = Date.now() + 20_000
+  const deadline = Date.now() + 15_000
   const targets = getPagePdfScrollTargets().slice(0, 1)
   let expandedControls = 0
   let loadSteps = 0
@@ -3106,9 +3106,9 @@ async function expandAllNestedRepliesForPdf(
   signal: AbortSignal,
   exportStartedAt: number,
 ): Promise<PdfReplyExpansionSummary> {
-  const processed = new WeakSet<Element>()
   const actionStates = new Map<string, { attempts: number; status: 'pending' | 'success' | 'failed' }>()
-  const deadline = Date.now() + 60_000
+  const expansionsPerFloor = new Map<number | null, number>()
+  const deadline = Math.min(Date.now() + 35_000, exportStartedAt + 50_000)
   const maxRounds = 20
   const actions: Array<{
     floorNumber: number | null
@@ -3120,7 +3120,7 @@ async function expandAllNestedRepliesForPdf(
     expandableButtonRemaining: number
   }> = []
   const replyCountBefore = countTiebaReplyItems(document)
-  const expandableCountBefore = findTiebaNestedExpandButtons(processed, false).length
+  const expandableCountBefore = findTiebaNestedExpandButtons(new WeakSet<Element>(), false).length
   const targets = getPagePdfScrollTargets()
   let rounds = 0
 
@@ -3132,22 +3132,24 @@ async function expandAllNestedRepliesForPdf(
       target.scrollTop = 0
       await waitForPdfDelay(180)
       while (Date.now() < deadline && !signal.aborted) {
-        const buttons = findTiebaNestedExpandButtons(processed, true).slice(0, 20)
+        // The same live DOM element may be reused after a partial expansion while
+        // its label changes (for example 37 remaining -> 17 remaining). Only
+        // suppress duplicate candidates in this scan, never across scans.
+        const processedThisScan = new WeakSet<Element>()
+        const buttons = findTiebaNestedExpandButtons(processedThisScan, true).slice(0, 20)
         for (const candidate of buttons) {
           if (signal.aborted) break
-          processed.add(candidate)
+          processedThisScan.add(candidate)
           const floorRoot = findTiebaFloorRootForElement(candidate)
           const floorNumber = floorRoot ? extractTiebaFloorNumber(floorRoot) : null
+          if ((expansionsPerFloor.get(floorNumber) ?? 0) >= 20) continue
           const buttonText = normalizeTiebaExpandLabel(candidate)
           const replyContainer = floorRoot
             ? findTiebaNestedReplyContainer(floorRoot, null, null)
             : null
-          const actionKey = [
-            floorRoot ? getTiebaSourceId(floorRoot, 'floor') : '',
-            floorNumber ?? '',
-            buttonText,
-            replyContainer ? getTiebaSourceId(replyContainer, 'reply') || getTiebaDomPath(replyContainer) : '',
-          ].join('|')
+          const beforeReplyCount = floorRoot ? countTiebaReplyItems(floorRoot) : countTiebaReplyItems(document)
+          const beforeFingerprints = floorRoot ? collectTiebaReplyFingerprints(floorRoot) : new Set<string>()
+          const actionKey = [floorNumber ?? '', buttonText, beforeFingerprints.size].join('|')
           const state = actionStates.get(actionKey)
           if (state?.status === 'success' || state?.status === 'failed' || (state?.attempts ?? 0) >= 2) continue
           const clickTarget = resolveTiebaExpandClickTarget(candidate)
@@ -3163,8 +3165,6 @@ async function expandAllNestedRepliesForPdf(
           const effectiveClickTarget = clickTarget ?? candidate
           effectiveClickTarget.scrollIntoView({ block: 'center', behavior: 'instant' })
           await waitForPdfDelay(120)
-          const beforeReplyCount = floorRoot ? countTiebaReplyItems(floorRoot) : countTiebaReplyItems(document)
-          const beforeFingerprints = floorRoot ? collectTiebaReplyFingerprints(floorRoot) : new Set<string>()
           effectiveClickTarget.click()
           clickedThisRound += 1
           let attempts = 1
@@ -3175,7 +3175,7 @@ async function expandAllNestedRepliesForPdf(
             buttonText,
             beforeReplyCount,
             beforeFingerprints,
-            Math.min(5_000, Math.max(0, deadline - Date.now())),
+            Math.min(3_000, Math.max(0, deadline - Date.now())),
             signal,
           )
           if (!change.success && !signal.aborted) {
@@ -3188,7 +3188,7 @@ async function expandAllNestedRepliesForPdf(
               buttonText,
               beforeReplyCount,
               beforeFingerprints,
-              Math.min(5_000, Math.max(0, deadline - Date.now())),
+              Math.min(2_500, Math.max(0, deadline - Date.now())),
               signal,
             )
           }
@@ -3196,6 +3196,7 @@ async function expandAllNestedRepliesForPdf(
             attempts,
             status: change.success ? 'success' : 'failed',
           })
+          if (change.success) expansionsPerFloor.set(floorNumber, (expansionsPerFloor.get(floorNumber) ?? 0) + 1)
           const afterReplyCount = change.afterReplyCount
           const remainingForFloor = floorRoot
             ? findTiebaNestedExpandButtons(new WeakSet<Element>(), false, floorRoot).length
@@ -3209,13 +3210,12 @@ async function expandAllNestedRepliesForPdf(
             timeout: change.timeout,
             expandableButtonRemaining: remainingForFloor,
           })
-          if (!change.success) {
-            captureSession.unexpandedReplyNotices.push({
-              floorNumber,
-              label: buttonText,
-              reason: signal.aborted ? 'timeout-aborted' : 'click-no-new-replies',
-            })
-          }
+          updateFinalUnexpandedNotice(
+            captureSession,
+            floorNumber,
+            floorRoot,
+            change.success ? '' : signal.aborted ? 'timeout-aborted' : 'click-no-new-replies',
+          )
           console.info('[DeepSeek PDF] nested reply expansion', {
             actionKey,
             floorNumber,
@@ -3230,6 +3230,9 @@ async function expandAllNestedRepliesForPdf(
             addedReplyCount: change.addedFingerprints.length,
             addedFingerprints: change.addedFingerprints,
             buttonStillExists: candidate.isConnected,
+            sameCandidateElementAfterExpansion: candidate.isConnected,
+            buttonLabelBefore: buttonText,
+            buttonLabelAfter: candidate.isConnected ? normalizeTiebaExpandLabel(candidate) : '',
             success: change.success,
             failureReason: change.success ? '' : signal.aborted ? 'aborted' : 'reply-count-not-increased',
           })
@@ -3246,6 +3249,7 @@ async function expandAllNestedRepliesForPdf(
   }
   await waitForPdfDelay(350)
   capturePagePdfSections(captureSession)
+  refreshFinalUnexpandedNotices(captureSession)
   const expandableCountAfter = findTiebaNestedExpandButtons(new WeakSet<Element>(), false).length
   const summary = {
     rounds,
@@ -3456,6 +3460,64 @@ function createPdfCaptureSession(): PdfCaptureSession {
   }
 }
 
+function updateFinalUnexpandedNotice(
+  session: PdfCaptureSession,
+  floorNumber: number | null,
+  floorRoot: HTMLElement | null,
+  reason: string,
+) {
+  session.unexpandedReplyNotices = session.unexpandedReplyNotices.filter((item) => item.floorNumber !== floorNumber)
+  if (!floorRoot) return
+  const remaining = findTiebaNestedExpandButtons(new WeakSet<Element>(), false, floorRoot)
+  const label = remaining.map(normalizeTiebaExpandLabel).find(Boolean)
+  if (label) session.unexpandedReplyNotices.push({ floorNumber, label, reason: reason || 'remaining-after-partial-expansion' })
+}
+
+function refreshFinalUnexpandedNotices(session: PdfCaptureSession) {
+  const finalByFloor = new Map<number | null, { floorNumber: number | null; label: string; reason: string }>()
+  for (const notice of session.unexpandedReplyNotices) finalByFloor.set(notice.floorNumber, notice)
+  for (const candidate of findTiebaNestedExpandButtons(new WeakSet<Element>(), false)) {
+    const floorRoot = findTiebaFloorRootForElement(candidate)
+    const floorNumber = floorRoot ? extractTiebaFloorNumber(floorRoot) : null
+    const label = normalizeTiebaExpandLabel(candidate)
+    if (label) finalByFloor.set(floorNumber, { floorNumber, label, reason: 'remaining-after-final-live-dom-scan' })
+  }
+  session.unexpandedReplyNotices = Array.from(finalByFloor.values())
+}
+
+function mergeCapturedFloorSection(previous: HTMLElement, current: HTMLElement, floorNumber: number) {
+  const beforeContent = previous.querySelector<HTMLElement>('.print-floor-content')?.innerText.trim() ?? ''
+  const afterContent = current.querySelector<HTMLElement>('.print-floor-content')?.innerText.trim() ?? ''
+  if (beforeContent && normalizeTiebaKeyText(beforeContent) !== normalizeTiebaKeyText(afterContent)) {
+    console.error('[PDF Export] floor content changed after reply expansion', {
+      floorNumber,
+      beforeContent,
+      afterContent,
+    })
+  }
+
+  const previousReplies = previous.querySelector<HTMLElement>('.print-replies')
+  const currentReplies = current.querySelector<HTMLElement>('.print-replies')
+  if (currentReplies) {
+    const destination = previousReplies ?? currentReplies.cloneNode(false) as HTMLElement
+    if (!previousReplies) previous.appendChild(destination)
+    const known = new Set(Array.from(destination.querySelectorAll<HTMLElement>('.print-reply')).map(getPrintReplyMergeKey))
+    for (const reply of Array.from(currentReplies.querySelectorAll<HTMLElement>('.print-reply'))) {
+      const key = getPrintReplyMergeKey(reply)
+      if (known.has(key)) continue
+      destination.appendChild(reply.cloneNode(true))
+      known.add(key)
+    }
+    previous.dataset.pdfReplyCount = String(destination.querySelectorAll('.print-reply').length)
+  }
+  return previous
+}
+
+function getPrintReplyMergeKey(reply: HTMLElement) {
+  return reply.dataset.pdfReplyId || normalizeTiebaKeyText(reply.innerText) + '|' +
+    Array.from(reply.querySelectorAll<HTMLImageElement>('img')).map((image) => image.currentSrc || image.src).join('|')
+}
+
 function capturePagePdfSections(session: PdfCaptureSession, step = -1) {
   if (!session.tieba) return []
   const root = document.querySelector<HTMLElement>('main, [role="main"]') ?? document.body
@@ -3484,11 +3546,9 @@ function capturePagePdfSections(session: PdfCaptureSession, step = -1) {
     if (!printSection) continue
     const previous = session.sections.get(`floor:${floor}`)?.node
     if (previous) {
-      const previousReplies = Number(previous.dataset.pdfReplyCount ?? 0)
-      const nextReplies = Number(printSection.dataset.pdfReplyCount ?? 0)
-      const previousLength = Number(previous.dataset.pdfContentLength ?? 0)
-      const nextLength = Number(printSection.dataset.pdfContentLength ?? 0)
-      if (nextReplies < previousReplies || (nextReplies === previousReplies && nextLength <= previousLength)) continue
+      mergeCapturedFloorSection(previous, printSection, floor)
+      session.coveredFloors.add(floor)
+      continue
     }
     if (!previous) newlyCapturedFloorNumbers.push(floor)
     session.sections.set(`floor:${floor}`, { key: `floor:${floor}`, order: floor, node: printSection })
@@ -4210,7 +4270,7 @@ function logPagePdfDiagnostics(session: PdfCaptureSession) {
     location: element.dataset.pdfLocation ?? '',
     contentPreview: (element.querySelector('.print-reply-content')?.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 50),
   })))
-  const diagnosticFloors = new Set([2, 3, 4, 5, 75, 76, 78, 79])
+  const diagnosticFloors = new Set([2, 3, 4, 5, 31, 49, 75, 76, 78, 79])
   const structuredDiagnostics = floorNodes.filter((element) => diagnosticFloors.has(Number(element.dataset.pdfFloor)))
     .map((element) => {
       const authorName = element.dataset.pdfAuthor ?? ''
@@ -4781,7 +4841,10 @@ function createPagePdfPrintRoot(captureSession: PdfCaptureSession) {
         if (notice) {
           const element = document.createElement('div')
           element.className = 'print-unexpanded-notice'
-          element.textContent = `【${notice.label} 未能展开，本次 PDF 内容可能不完整】`
+          const remaining = /展开\s*(\d+)\s*条回复/.exec(notice.label)?.[1]
+          element.textContent = remaining
+            ? `【仍有 ${remaining} 条回复未能展开，本次 PDF 内容可能不完整】`
+            : `【${notice.label} 未能展开，本次 PDF 内容可能不完整】`
           section.node.appendChild(element)
         }
         documentNode.appendChild(section.node)

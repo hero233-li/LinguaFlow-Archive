@@ -49,6 +49,16 @@ type PdfFloorSnapshot = {
   contentImages: string[]
   contentFingerprint: string
 }
+type TiebaContentBlock = {
+  type: 'paragraph' | 'line' | 'list-item' | 'blockquote'
+  text: string
+  sourcePath: string
+  preserveWhitespace: boolean
+}
+type TiebaAuthorResult = {
+  name: string
+  source: 'author-node' | 'avatar-alt' | 'other'
+}
 type PdfCaptureSession = {
   tieba: boolean
   sections: Map<string, PdfCapturedSection>
@@ -3561,6 +3571,10 @@ function validatePdfCaptureIntegrity(
     const node = session.sections.get(`floor:${floorNumber}`)?.node
     if (!base || !node) continue
     const final = snapshotCapturedFloor(node, floorNumber)
+    if (!base.avatarUrl && final.avatarUrl) {
+      base.avatarUrl = final.avatarUrl
+      base.avatarSourcePath = final.avatarSourcePath
+    }
     if (base.avatarUrl !== final.avatarUrl) {
       session.avatarChangedFloors.push(floorNumber)
       console.error('[PDF Export] floor avatar changed after reply expansion', {
@@ -3657,6 +3671,11 @@ function mergeCapturedFloorSection(previous: HTMLElement, current: HTMLElement, 
     console.error('[PDF Export] floor avatar changed after reply expansion', {
       floorNumber, beforeAvatarUrl, afterAvatarUrl,
     })
+  }
+  if (!beforeAvatarUrl && afterAvatarUrl) {
+    const currentAvatar = current.querySelector<HTMLImageElement>('.print-floor-header .print-avatar')
+    const previousHeader = previous.querySelector<HTMLElement>('.print-floor-header')
+    if (currentAvatar && previousHeader) previousHeader.prepend(currentAvatar.cloneNode(true))
   }
 
   const previousReplies = previous.querySelector<HTMLElement>('.print-replies')
@@ -3820,13 +3839,28 @@ function createStaticPdfSection(source: HTMLElement, floor: number) {
   const title = floor === 0 ? findTiebaPrintTitle(source) : ''
   const timeNode = findTiebaTimeNode(source)
   const time = timeNode ? getTiebaNodeText(timeNode) : findTiebaPrintTime(source)
-  const author = findTiebaPrintAuthor(source, title, time)
+  const authorResult = findTiebaPrintAuthorResult(source, title, time)
+  let author = authorResult.name
+  let authorSource = findTiebaPrintAuthorNode(source, author)
+  const floorHeader = floor > 0
+    ? findTiebaFloorHeaderRoot(source, floor, authorSource, timeNode)
+    : null
+  const avatar = floor > 0
+    ? findTiebaFloorHeaderAvatar({
+        floorRoot: source,
+        floorHeader,
+        authorNode: authorSource,
+        authorName: author,
+        floorNumber: floor,
+        timeNode,
+      })
+    : findTiebaPrintAvatar(source)
+  if (!author && avatar?.alt) {
+    author = avatar.alt.replace(/\s+/g, ' ').trim().slice(0, 48)
+    authorSource = findTiebaPrintAuthorNode(source, author)
+  }
   const badge = findTiebaPrintBadge(source)
   const isOriginalPoster = findTiebaOriginalPoster(source)
-  const authorSource = findTiebaPrintAuthorNode(source, author)
-  const avatar = floor > 0
-    ? findTiebaFloorHeaderAvatar(source, authorSource, floor)
-    : findTiebaPrintAvatar(source)
   const replyElements = floor > 0 ? findTiebaReplyElements(source, authorSource, avatar) : []
   const replyCount = replyElements.length
   const locationNode = findTiebaLocationNode(source, timeNode)
@@ -3857,6 +3891,8 @@ function createStaticPdfSection(source: HTMLElement, floor: number) {
   section.dataset.pdfAuthor = author
   section.dataset.pdfLocation = location
   section.dataset.pdfContentSourcePath = getTiebaDomPath(contentSource)
+  section.dataset.pdfAuthorNameSource = authorResult.source
+  if (floorHeader) section.dataset.pdfFloorHeaderSourcePath = getTiebaDomPath(floorHeader)
   if (authorSource) section.dataset.pdfAuthorSourcePath = getTiebaDomPath(authorSource)
   if (locationNode) section.dataset.pdfMetadataSourcePath = getTiebaDomPath(locationNode)
   section.dataset.pdfContentPreview = contentText.slice(0, 2_000)
@@ -3874,7 +3910,11 @@ function createStaticPdfSection(source: HTMLElement, floor: number) {
     image.dataset.pdfSourcePath = getTiebaDomPath(avatar)
     header.appendChild(image)
   }
-  if (floor === 49) logTiebaFloorAvatarSelection(source, authorSource, avatar, floor, author)
+  if (floor === 3 || floor === 49) {
+    logTiebaFloorAvatarSelection(
+      source, floorHeader, authorSource, avatar, floor, author, authorResult.source, content,
+    )
+  }
   const authorInfo = document.createElement('div')
   authorInfo.className = 'print-author-info'
   if (title) {
@@ -3991,17 +4031,22 @@ function getTiebaNodeText(element: HTMLElement) {
   return (element.textContent ?? '').replace(/\s+/g, ' ').trim()
 }
 
-function findTiebaPrintAuthor(source: HTMLElement, title: string, time: string) {
+function findTiebaPrintAuthorResult(source: HTMLElement, title: string, time: string): TiebaAuthorResult {
   const selectors = '[class*="author" i], [class*="username" i], [class*="user-name" i], [class*="nickname" i], [class*="name" i]'
   const rejected = new Set([title, time])
   const candidates = Array.from(source.querySelectorAll<HTMLElement>(selectors))
     .filter((element) => !element.closest('[hidden], [aria-hidden="true"]'))
     .map((element) => getTiebaFieldText(element))
     .filter((text) => text.length >= 1 && text.length <= 48 && !rejected.has(text) && !isTiebaPrintUiText(text))
-  if (candidates[0]) return candidates[0]
+  if (candidates[0]) return { name: candidates[0], source: 'author-node' }
   const avatar = findTiebaPrintAvatar(source)
   const alt = avatar?.alt.replace(/\s+/g, ' ').trim() ?? ''
-  return alt.length <= 48 ? alt : ''
+  if (alt && alt.length <= 48) return { name: alt, source: 'avatar-alt' }
+  return { name: '', source: 'other' }
+}
+
+function findTiebaPrintAuthor(source: HTMLElement, title: string, time: string) {
+  return findTiebaPrintAuthorResult(source, title, time).name
 }
 
 function findTiebaPrintAuthorNode(source: HTMLElement, author: string) {
@@ -4053,39 +4098,89 @@ function findTiebaPrintAvatar(source: HTMLElement) {
     .sort((left, right) => right.score - left.score)[0]?.image ?? null
 }
 
-function findTiebaFloorHeaderAvatar(
+function findTiebaFloorHeaderRoot(
   floorRoot: HTMLElement,
-  authorNode: HTMLElement | null,
   floorNumber: number,
+  authorNode: HTMLElement | null,
+  timeNode: HTMLElement | null,
 ) {
-  if (!authorNode) return null
+  const marker = Array.from(floorRoot.querySelectorAll<HTMLElement>('*')).find((element) =>
+    element.children.length === 0 &&
+    new RegExp(`^第\\s*${floorNumber}\\s*楼$`).test((element.textContent ?? '').replace(/\s+/g, ' ').trim()),
+  ) ?? null
   const excludedSelector = [
     '[class*="reply" i]', '[class*="comment" i]', '[class*="editor" i]',
     '[class*="composer" i]', 'form', 'textarea', '[contenteditable="true"]',
   ].join(',')
-  let authorHeader: HTMLElement | null = authorNode
-  for (let depth = 0; authorHeader && depth < 14; depth += 1) {
-    if (!authorHeader.closest(excludedSelector)) {
-      const images = Array.from(authorHeader.querySelectorAll<HTMLImageElement>('img'))
-        .filter((image) => !image.closest(excludedSelector))
-      const avatar = findTiebaPrintAvatarFromImages(images)
-      if (avatar && findNearestTiebaFloorNumber(avatar, floorRoot) === floorNumber) return avatar
+  const anchors = [authorNode, marker, timeNode].filter((node): node is HTMLElement => Boolean(node))
+  const starts = [authorNode, marker, timeNode].filter((node): node is HTMLElement => Boolean(node))
+  for (const start of starts) {
+    let current: HTMLElement | null = start
+    for (let depth = 0; current && depth < 16; depth += 1) {
+      if (
+        anchors.every((anchor) => current?.contains(anchor)) &&
+        !current.closest(excludedSelector) &&
+        floorRoot.contains(current)
+      ) return current
+      if (current === floorRoot) break
+      current = current.parentElement
     }
-    if (authorHeader === floorRoot) break
-    authorHeader = authorHeader.parentElement
   }
-  return null
+  return floorRoot
 }
 
-function findTiebaPrintAvatarFromImages(images: HTMLImageElement[]) {
+function findTiebaFloorHeaderAvatar(options: {
+  floorRoot: HTMLElement
+  floorHeader: HTMLElement | null
+  authorNode: HTMLElement | null
+  authorName: string
+  floorNumber: number
+  timeNode: HTMLElement | null
+}) {
+  const { floorRoot, floorHeader, authorNode, authorName, floorNumber } = options
+  if (!floorHeader) return null
+  const floorMarker = Array.from(floorRoot.querySelectorAll<HTMLElement>('*')).find((element) =>
+    element.children.length === 0 &&
+    new RegExp(`^第\\s*${floorNumber}\\s*楼$`).test((element.textContent ?? '').replace(/\s+/g, ' ').trim()),
+  ) ?? null
+  const excludedSelector = [
+    '[class*="reply" i]', '[class*="comment" i]', '[class*="editor" i]',
+    '[class*="composer" i]', '[class*="content" i]',
+    'form', 'textarea', '[contenteditable="true"]',
+  ].join(',')
+  const images = Array.from(floorHeader.querySelectorAll<HTMLImageElement>('img')).filter((image) => {
+    if (!image.src && !image.currentSrc) return false
+    const excluded = image.closest<HTMLElement>(excludedSelector)
+    if (excluded && excluded !== floorHeader && excluded !== floorRoot) return false
+    if (floorMarker && !(image.compareDocumentPosition(floorMarker) & Node.DOCUMENT_POSITION_FOLLOWING)) return false
+    return findNearestTiebaFloorNumber(image, floorRoot) === floorNumber
+  })
+  return findTiebaPrintAvatarFromImages(images, authorName, authorNode)
+}
+
+function findTiebaPrintAvatarFromImages(
+  images: HTMLImageElement[],
+  authorName = '',
+  authorNode: HTMLElement | null = null,
+) {
   return images.map((image) => {
     const rect = image.getBoundingClientRect()
     const width = rect.width || image.naturalWidth
     const height = rect.height || image.naturalHeight
     const square = Math.abs(width - height) <= Math.max(width, height) * 0.35
     const named = /avatar|portrait|user|head/i.test(`${image.className} ${image.alt}`)
-    return { image, width, height, score: (named ? 100 : 0) + (square ? 30 : 0) - Math.abs(width - 40) }
-  }).filter(({ image, width, height }) => Boolean(image.src) && width >= 20 && height >= 20 && width <= 160 && height <= 160)
+    const alt = image.alt.replace(/\s+/g, ' ').trim()
+    const authorMatch = Boolean(authorName && (alt === authorName || alt.includes(authorName)))
+    const sameRow = Boolean(authorNode && image.parentElement?.parentElement?.contains(authorNode))
+    const visible = rect.width > 0 && rect.height > 0
+    return {
+      image,
+      width,
+      height,
+      score: (authorMatch ? 220 : 0) + (named ? 100 : 0) + (square ? 45 : 0) +
+        (sameRow ? 30 : 0) + (visible ? 15 : 0) - Math.abs(width - 40),
+    }
+  }).filter(({ image, width, height }) => Boolean(image.src || image.currentSrc) && width >= 20 && height >= 20 && width <= 100 && height <= 100)
     .sort((left, right) => right.score - left.score)[0]?.image ?? null
 }
 
@@ -4105,15 +4200,27 @@ function findNearestTiebaFloorNumber(element: Element, floorRoot: HTMLElement) {
 
 function logTiebaFloorAvatarSelection(
   floorRoot: HTMLElement,
+  floorHeader: HTMLElement | null,
   authorNode: HTMLElement | null,
   avatar: HTMLImageElement | null,
   floorNumber: number,
   authorName: string,
+  authorNameSource: TiebaAuthorResult['source'],
+  content: HTMLElement,
 ) {
   const parent = avatar?.parentElement ?? null
   console.info('[PDF Export] floor avatar selection', {
     floorNumber,
     authorName,
+    authorNameSource,
+    authorSourceFound: Boolean(authorNode),
+    authorSourcePath: authorNode ? getTiebaDomPath(authorNode) : '',
+    floorHeaderFound: Boolean(floorHeader),
+    floorHeaderPath: floorHeader ? getTiebaDomPath(floorHeader) : '',
+    floorAvatarFound: Boolean(avatar),
+    floorAvatarUrl: avatar?.currentSrc || avatar?.src || '',
+    floorAvatarSourcePath: avatar ? getTiebaDomPath(avatar) : '',
+    avatarFailureReason: avatar ? '' : floorHeader ? 'no-high-confidence-header-avatar' : 'floor-header-not-found',
     selectedAvatarUrl: avatar?.currentSrc || avatar?.src || '',
     avatarSourcePath: avatar ? getTiebaDomPath(avatar) : '',
     avatarParentPath: parent ? getTiebaDomPath(parent) : '',
@@ -4123,6 +4230,12 @@ function logTiebaFloorAvatarSelection(
     avatarInsideReplies: Boolean(avatar?.closest('[class*="reply" i], [class*="comment" i]')),
     avatarInsideComposer: Boolean(avatar?.closest('[class*="composer" i], form, textarea')),
     avatarInsideEditor: Boolean(avatar?.closest('[class*="editor" i], [contenteditable="true"]')),
+    contentBlockCount: content.children.length,
+    contentBlocks: Array.from(content.children).map((element) => ({
+      type: element.getAttribute('data-pdf-content-block-type') || element.tagName.toLowerCase(),
+      textPreview: (element.textContent ?? '').replace(/\s+/g, ' ').trim().slice(0, 180),
+      sourcePath: element.getAttribute('data-pdf-source-path') || '',
+    })),
   })
 }
 
@@ -4138,6 +4251,15 @@ function findTiebaAuthorMetadataRoots(source: HTMLElement, avatar: HTMLImageElem
   return roots
 }
 
+const tiebaContentControlSelector = [
+  'button', 'input', 'textarea', 'select', 'form', 'svg', 'canvas',
+  '[role="button"]', '[contenteditable="true"]', '[aria-hidden="true"]', '[hidden]',
+  '[class*="toolbar" i]', '[class*="operation" i]', '[class*="action" i]',
+  '[class*="like" i]', '[class*="vote" i]', '[class*="share" i]',
+  '[class*="collect" i]', '[class*="favorite" i]', '[class*="follow" i]',
+  '[class*="menu" i]', '[class*="editor" i]', '[class*="input" i]',
+].join(',')
+
 function createTiebaPrintContent(
   source: HTMLElement,
   excluded: Set<string>,
@@ -4148,44 +4270,20 @@ function createTiebaPrintContent(
   replyId = '',
 ) {
   const content = document.createElement('div')
-  const controlSelector = [
-    'button', 'input', 'textarea', 'select', 'form', 'svg', 'canvas',
-    '[role="button"]', '[contenteditable="true"]', '[aria-hidden="true"]', '[hidden]',
-    '[class*="toolbar" i]', '[class*="operation" i]', '[class*="action" i]',
-    '[class*="like" i]', '[class*="vote" i]', '[class*="share" i]',
-    '[class*="collect" i]', '[class*="favorite" i]', '[class*="follow" i]',
-    '[class*="menu" i]', '[class*="editor" i]', '[class*="input" i]',
-  ].join(',')
-  const groups = new Map<HTMLElement, { node: Node; parts: string[] }>()
-  const walker = document.createTreeWalker(source, NodeFilter.SHOW_TEXT)
-  let node: Node | null
-  while ((node = walker.nextNode())) {
-    const parent = node.parentElement
-    const text = (node.nodeValue ?? '').replace(/\s+/g, ' ').trim()
-    if (
-      !parent || !text || parent.closest(controlSelector) || isInsideTiebaExcludedRoot(parent, excludedRoots) ||
-      excluded.has(text) || isTiebaPrintUiText(text)
-    ) continue
-    const block = parent.closest<HTMLElement>('p, li, blockquote, pre, div') ?? parent
-    const existing = groups.get(block)
-    if (existing) existing.parts.push(text)
-    else groups.set(block, { node, parts: [text] })
-  }
   const items: Array<{ node: Node; element: HTMLElement }> = []
-  const seenText = new Set<string>()
-  groups.forEach(({ node: firstNode, parts }, block) => {
-    const lines = getTiebaContentLines(block, parts)
-    lines.forEach((text) => {
-      if (!text || seenText.has(text)) return
-      seenText.add(text)
-      const paragraph = document.createElement('p')
-      paragraph.textContent = text
-      items.push({ node: firstNode, element: paragraph })
-    })
+  const blocks = extractTiebaContentBlocks(source, excluded, excludedRoots)
+  blocks.forEach((block) => {
+    const paragraph = document.createElement(block.type === 'blockquote' ? 'blockquote' : 'p')
+    paragraph.textContent = block.text
+    paragraph.dataset.pdfContentBlockType = block.type
+    paragraph.dataset.pdfSourcePath = block.sourcePath
+    if (block.type === 'list-item') paragraph.classList.add('print-content-list-item')
+    if (block.preserveWhitespace) paragraph.classList.add('print-content-pre-line')
+    items.push({ node: block.sourceNode, element: paragraph })
   })
   source.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
     if (
-      image === avatar || !image.src || image.closest(controlSelector) ||
+      image === avatar || !image.src || image.closest(tiebaContentControlSelector) ||
       isInsideTiebaExcludedRoot(image, excludedRoots)
     ) return
     const rect = image.getBoundingClientRect()
@@ -4212,24 +4310,84 @@ function createTiebaPrintContent(
   return content
 }
 
-function getTiebaContentLines(block: HTMLElement, parts: string[]) {
-  if (!block.querySelector('br')) {
-    const text = parts.join(' ').replace(/\s+/g, ' ').trim()
-    return text ? [text] : []
+function extractTiebaContentBlocks(
+  source: HTMLElement,
+  excludedTexts: Set<string>,
+  excludedRoots: Set<HTMLElement>,
+) {
+  const blocks: Array<TiebaContentBlock & { sourceNode: Node }> = []
+  const blockTags = new Set(['P', 'DIV', 'LI', 'BLOCKQUOTE', 'PRE', 'SECTION', 'ARTICLE'])
+  const isExcluded = (element: HTMLElement) => Boolean(
+    element.closest(tiebaContentControlSelector) || isInsideTiebaExcludedRoot(element, excludedRoots),
+  )
+  const collectInlineText = (node: Node): string => {
+    if (node.nodeType === Node.TEXT_NODE) return node.nodeValue ?? ''
+    if (!(node instanceof HTMLElement) || isExcluded(node)) return ''
+    if (node.tagName === 'BR') return '\n'
+    return Array.from(node.childNodes).map(collectInlineText).join('')
   }
-  // innerText retains the author-authored <br> boundaries that textContent and
-  // whitespace normalization erase. Keep each visual source line as its own
-  // printable paragraph so the PDF mirrors the post instead of forming one blob.
-  const allowed = new Set(parts.map((part) => part.replace(/\s+/g, ' ').trim()).filter(Boolean))
-  const lines = block.innerText.split(/\n+/)
-    .map((line) => line.replace(/[\t ]+/g, ' ').trim())
-    .filter(Boolean)
-  const retained = lines.filter((line) => {
-    const normalized = line.replace(/\s+/g, ' ').trim()
-    if (allowed.has(normalized)) return true
-    return parts.some((part) => normalized.includes(part) || part.includes(normalized))
-  })
-  return retained.length > 0 ? retained : parts.map((part) => part.replace(/\s+/g, ' ').trim()).filter(Boolean)
+  const normalizeLine = (text: string, preserveWhitespace: boolean) => preserveWhitespace
+    ? text.replace(/\r/g, '').trim()
+    : text.replace(/[\t\f\v ]+/g, ' ').trim()
+  const pushText = (element: HTMLElement, rawText: string, forcedType?: TiebaContentBlock['type']) => {
+    const whiteSpace = getComputedStyle(element).whiteSpace
+    const preserveWhitespace = element.tagName === 'PRE' || /^(?:pre|pre-wrap|break-spaces)$/.test(whiteSpace)
+    const lines = rawText.replace(/\r/g, '').split(/\n+/)
+      .map((line) => normalizeLine(line, preserveWhitespace))
+      .filter(Boolean)
+    lines.forEach((text, index) => {
+      const normalized = text.replace(/\s+/g, ' ').trim()
+      if (!normalized || excludedTexts.has(normalized) || isTiebaPrintUiText(normalized)) return
+      const inferredType: TiebaContentBlock['type'] = forcedType ??
+        (element.tagName === 'LI' || /^\s*\d+[.、]/.test(text) ? 'list-item' :
+          element.tagName === 'BLOCKQUOTE' ? 'blockquote' : index > 0 ? 'line' : 'paragraph')
+      blocks.push({
+        type: inferredType,
+        text,
+        sourcePath: getTiebaDomPath(element),
+        preserveWhitespace: preserveWhitespace || lines.length > 1,
+        sourceNode: element,
+      })
+    })
+  }
+  const walkContainer = (element: HTMLElement) => {
+    if (isExcluded(element)) return
+    let inlineNodes: Node[] = []
+    const flushInline = () => {
+      if (inlineNodes.length === 0) return
+      pushText(element, inlineNodes.map(collectInlineText).join(''))
+      inlineNodes = []
+    }
+    for (const child of Array.from(element.childNodes)) {
+      if (child instanceof HTMLElement && child.tagName === 'BR') {
+        inlineNodes.push(child)
+        continue
+      }
+      if (child instanceof HTMLElement && blockTags.has(child.tagName)) {
+        flushInline()
+        processBlock(child)
+        continue
+      }
+      inlineNodes.push(child)
+    }
+    flushInline()
+  }
+  const processBlock = (element: HTMLElement) => {
+    if (isExcluded(element)) return
+    const nestedBlocks = Array.from(element.children).filter((child) =>
+      child instanceof HTMLElement && blockTags.has(child.tagName) && !isExcluded(child),
+    ) as HTMLElement[]
+    if (nestedBlocks.length > 0 && !['P', 'LI', 'BLOCKQUOTE', 'PRE'].includes(element.tagName)) {
+      walkContainer(element)
+      return
+    }
+    const type: TiebaContentBlock['type'] = element.tagName === 'LI' ? 'list-item' :
+      element.tagName === 'BLOCKQUOTE' ? 'blockquote' : 'paragraph'
+    pushText(element, collectInlineText(element), type)
+  }
+
+  walkContainer(source)
+  return blocks
 }
 
 function isInsideTiebaExcludedRoot(element: Element, roots: Set<HTMLElement>) {
@@ -4885,7 +5043,14 @@ function installPagePdfStyles(captureSession: PdfCaptureSession) {
       }
       html.deepseek-pdf-export #deepseek-pdf-print-root .print-post-content p,
       html.deepseek-pdf-export #deepseek-pdf-print-root .print-floor-content p {
-        margin: 0 0 7px !important;
+        margin: 0 0 0.65em !important;
+      }
+      html.deepseek-pdf-export #deepseek-pdf-print-root .print-post-content p:last-child,
+      html.deepseek-pdf-export #deepseek-pdf-print-root .print-floor-content p:last-child {
+        margin-bottom: 0 !important;
+      }
+      html.deepseek-pdf-export #deepseek-pdf-print-root .print-content-pre-line {
+        white-space: pre-wrap !important;
       }
       html.deepseek-pdf-export #deepseek-pdf-print-root .print-content-image {
         display: block !important;

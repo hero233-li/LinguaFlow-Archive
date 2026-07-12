@@ -37,6 +37,18 @@ type PdfCapturedSection = {
   order: number
   node: HTMLElement
 }
+type PdfFloorSnapshot = {
+  floorId: string
+  floorNumber: number
+  authorName: string
+  avatarUrl: string
+  avatarSourcePath: string
+  createdAt: string
+  location: string
+  content: string
+  contentImages: string[]
+  contentFingerprint: string
+}
 type PdfCaptureSession = {
   tieba: boolean
   sections: Map<string, PdfCapturedSection>
@@ -44,6 +56,15 @@ type PdfCaptureSession = {
   expectedFloorCount?: number
   scrollWindows: Array<{ step: number; scrollTop: number; mountedFloorNumbers: number[]; newlyCapturedFloorNumbers: number[]; allCapturedFloorNumbers: number[] }>
   unexpandedReplyNotices: Array<{ floorNumber: number | null; label: string; reason: string }>
+  baseFloorSnapshots: Map<number, PdfFloorSnapshot>
+  floorNumbersBeforeExpansion: number[]
+  floorNumbersAfterExpansion: number[]
+  endMarkerVisibleBeforeExpansion: boolean
+  endMarkerVisibleAfterExpansion: boolean
+  avatarChangedFloors: number[]
+  contentChangedFloors: number[]
+  floorLoadingCompleted: boolean
+  exhaustedReplyFloors: Set<number | null>
 }
 type PdfOwnershipType = 'floor-author' | 'floor-metadata' | 'floor-content' | 'floor-image' |
   'reply-author' | 'reply-metadata' | 'reply-content' | 'reply-image'
@@ -2766,7 +2787,15 @@ async function preparePagePdfExport(options: PdfExportOptions): Promise<PdfExpor
   cleanupPagePdfExport()
   const startedAt = Date.now()
   const controller = new AbortController()
-  const hardTimeout = window.setTimeout(() => controller.abort(), 55_000)
+  const globalDeadline = startedAt + 55_000
+  const printReserveMs = 5_000
+  let currentPhase = 'start'
+  let controllerAbortedAt: number | null = null
+  const hardTimeout = window.setTimeout(() => {
+    controllerAbortedAt = Date.now()
+    console.error('[PDF Export] global hard timeout', { controllerAbortedAt, currentPhase })
+    controller.abort()
+  }, Math.max(0, globalDeadline - Date.now()))
   pdfKnownScrollContainers = findPdfScrollContainers()
   const originalScrollX = window.scrollX
   const originalScrollY = window.scrollY
@@ -2781,16 +2810,25 @@ async function preparePagePdfExport(options: PdfExportOptions): Promise<PdfExpor
     logPdfExportPhase('start', startedAt, captureSession)
     capturePagePdfSections(captureSession)
     if (options.autoLoad) {
+      currentPhase = 'load-and-capture-all-floors'
       logPdfExportPhase('load-floors-start', startedAt, captureSession)
-      const result = await loadLongPageForPdf(Boolean(options.expandComments), captureSession, controller.signal)
+      const floorLoadDeadline = Math.min(startedAt + 30_000, globalDeadline - printReserveMs)
+      const result = await loadLongPageForPdf(captureSession, controller.signal, floorLoadDeadline)
       expandedControls = result.expandedControls
       loadSteps = result.loadSteps
       completedFully = result.completedFully
+      captureSession.floorLoadingCompleted = result.completedFully
+      captureSession.floorNumbersBeforeExpansion = getCapturedFloorNumbers(captureSession)
+      captureSession.endMarkerVisibleBeforeExpansion = isTiebaEndMarkerVisible()
+      freezeBaseFloorSnapshots(captureSession)
       logPdfExportPhase('load-floors-end', startedAt, captureSession)
-      if (options.expandComments && !controller.signal.aborted) {
+      if (options.expandComments && !controller.signal.aborted && Date.now() < globalDeadline - printReserveMs) {
+        currentPhase = 'expand-nested-replies'
         logPdfExportPhase('expand-replies-start', startedAt, captureSession)
         try {
-          replyExpansion = await expandAllNestedRepliesForPdf(captureSession, controller.signal, startedAt)
+          replyExpansion = await expandAllNestedRepliesForPdf(
+            captureSession, controller.signal, startedAt, globalDeadline - printReserveMs,
+          )
         } catch (error) {
           console.warn('[PDF Export] expand replies failed; continuing with loaded content', error)
         }
@@ -2807,10 +2845,14 @@ async function preparePagePdfExport(options: PdfExportOptions): Promise<PdfExpor
       })
     }
 
+    captureSession.floorNumbersAfterExpansion = getCapturedFloorNumbers(captureSession)
+    captureSession.endMarkerVisibleAfterExpansion = isTiebaEndMarkerVisible()
+    validatePdfCaptureIntegrity(captureSession, controllerAbortedAt, currentPhase)
     restorePdfScrollPositions(originalContainerScroll)
     window.scrollTo({ left: originalScrollX, top: originalScrollY, behavior: 'instant' })
     await waitForPdfDelay(240)
     await waitForPrintableImages(controller.signal.aborted ? 250 : 4_000)
+    currentPhase = 'build-print-page'
     logPdfExportPhase('extract-start', startedAt, captureSession)
     capturePagePdfSections(captureSession)
     installPagePdfStyles(captureSession)
@@ -2866,11 +2908,10 @@ async function preparePagePdfExport(options: PdfExportOptions): Promise<PdfExpor
 }
 
 async function loadLongPageForPdf(
-  expandComments: boolean,
   captureSession: PdfCaptureSession,
   signal: AbortSignal,
+  deadline: number,
 ) {
-  const deadline = Date.now() + 15_000
   const targets = getPagePdfScrollTargets().slice(0, 1)
   let expandedControls = 0
   let loadSteps = 0
@@ -2882,7 +2923,6 @@ async function loadLongPageForPdf(
       index,
       targets.length,
       deadline,
-      expandComments,
       expandedControls,
       loadSteps,
       captureSession,
@@ -2904,7 +2944,6 @@ async function traversePagePdfScrollTarget(
   targetIndex: number,
   targetCount: number,
   deadline: number,
-  expandComments: boolean,
   initialExpanded: number,
   initialSteps: number,
   captureSession: PdfCaptureSession,
@@ -2920,12 +2959,9 @@ async function traversePagePdfScrollTarget(
   let unchangedFloorPasses = 0
   let previousFloorCount = captureSession.sections.size
   let previousLastFloor = getLastCapturedFloor(captureSession)
-  while (!signal.aborted && Date.now() < deadline && loadSteps < 30) {
+  while (!signal.aborted && Date.now() < deadline && loadSteps < 160) {
     capturePagePdfSections(captureSession, loadSteps)
-    const expandedThisPass = expandComments ? expandVisiblePdfCommentControls(80) : 0
-    expandedControls += expandedThisPass
-    if (expandedThisPass > 0) await waitForPdfDelay(520)
-    if (expandedThisPass > 0) capturePagePdfSections(captureSession)
+    const expandedThisPass = 0
 
     const viewport = Math.max(320, target.clientHeight || window.innerHeight)
     const maximum = Math.max(0, target.scrollHeight - viewport)
@@ -2942,15 +2978,12 @@ async function traversePagePdfScrollTarget(
       await waitForPdfDelay(expandedThisPass > 0 ? 650 : 420)
       const nextMaximum = Math.max(0, target.scrollHeight - Math.max(320, target.clientHeight || viewport))
       const grew = nextMaximum > maximum + 24
-      const lateExpanded = expandComments ? expandVisiblePdfCommentControls(80) : 0
-      expandedControls += lateExpanded
-      if (lateExpanded > 0) await waitForPdfDelay(520)
-      if (lateExpanded > 0) capturePagePdfSections(captureSession)
+      const lateExpanded = 0
       stableBottomPasses = grew || expandedThisPass > 0 || lateExpanded > 0
         ? 0
         : stableBottomPasses + 1
       if (grew) target.scrollTop = Math.min(nextMaximum, target.scrollTop + viewport * 0.72)
-      if (stableBottomPasses >= 4) {
+      if (stableBottomPasses >= 3 && isTiebaEndMarkerVisible()) {
         loadSteps += 1
         reportPagePdfLoadingProgress(
           targetIndex + 1,
@@ -2971,7 +3004,7 @@ async function traversePagePdfScrollTarget(
       : 0
     previousFloorCount = floorCount
     previousLastFloor = lastFloor
-    if (unchangedFloorPasses >= 3 && atBottom) {
+    if (unchangedFloorPasses >= 3 && atBottom && isTiebaEndMarkerVisible()) {
       return { expandedControls, loadSteps, completedFully: true }
     }
     reportPagePdfLoadingProgress(
@@ -3105,10 +3138,11 @@ async function expandAllNestedRepliesForPdf(
   captureSession: PdfCaptureSession,
   signal: AbortSignal,
   exportStartedAt: number,
+  expandDeadline: number,
 ): Promise<PdfReplyExpansionSummary> {
   const actionStates = new Map<string, { attempts: number; status: 'pending' | 'success' | 'failed' }>()
   const expansionsPerFloor = new Map<number | null, number>()
-  const deadline = Math.min(Date.now() + 35_000, exportStartedAt + 50_000)
+  const deadline = Math.min(Date.now() + 35_000, expandDeadline)
   const maxRounds = 20
   const actions: Array<{
     floorNumber: number | null
@@ -3197,6 +3231,12 @@ async function expandAllNestedRepliesForPdf(
             status: change.success ? 'success' : 'failed',
           })
           if (change.success) expansionsPerFloor.set(floorNumber, (expansionsPerFloor.get(floorNumber) ?? 0) + 1)
+          if (!change.success && !change.timeout && !/\d+/.test(buttonText)) {
+            // Tieba sometimes leaves the generic expand control mounted after the
+            // final reply. A verified no-change click means the thread is exhausted,
+            // not that PDF data is incomplete.
+            captureSession.exhaustedReplyFloors.add(floorNumber)
+          }
           const afterReplyCount = change.afterReplyCount
           const remainingForFloor = floorRoot
             ? findTiebaNestedExpandButtons(new WeakSet<Element>(), false, floorRoot).length
@@ -3216,6 +3256,10 @@ async function expandAllNestedRepliesForPdf(
             floorRoot,
             change.success ? '' : signal.aborted ? 'timeout-aborted' : 'click-no-new-replies',
           )
+          if (captureSession.exhaustedReplyFloors.has(floorNumber)) {
+            captureSession.unexpandedReplyNotices = captureSession.unexpandedReplyNotices
+              .filter((item) => item.floorNumber !== floorNumber)
+          }
           console.info('[DeepSeek PDF] nested reply expansion', {
             actionKey,
             floorNumber,
@@ -3457,6 +3501,116 @@ function createPdfCaptureSession(): PdfCaptureSession {
     coveredFloors: new Set<number>(),
     scrollWindows: [],
     unexpandedReplyNotices: [],
+    baseFloorSnapshots: new Map(),
+    floorNumbersBeforeExpansion: [],
+    floorNumbersAfterExpansion: [],
+    endMarkerVisibleBeforeExpansion: false,
+    endMarkerVisibleAfterExpansion: false,
+    avatarChangedFloors: [],
+    contentChangedFloors: [],
+    floorLoadingCompleted: false,
+    exhaustedReplyFloors: new Set(),
+  }
+}
+
+function isTiebaEndMarkerVisible() {
+  return Array.from(document.querySelectorAll<HTMLElement>('body *')).some((element) => {
+    if (element.children.length > 2 || element.closest('[hidden], [aria-hidden="true"]')) return false
+    return /已加载全部评论/.test((element.textContent ?? '').replace(/\s+/g, ' ').trim())
+  })
+}
+
+function snapshotCapturedFloor(node: HTMLElement, floorNumber: number): PdfFloorSnapshot {
+  const avatar = node.querySelector<HTMLImageElement>(':scope .print-floor-header .print-avatar')
+  const content = node.querySelector<HTMLElement>('.print-floor-content')?.innerText.trim() ?? ''
+  const contentImages = Array.from(node.querySelectorAll<HTMLImageElement>('.print-floor-content img'))
+    .map((image) => image.currentSrc || image.src).filter(Boolean)
+  return {
+    floorId: node.dataset.pdfFloorId ?? `floor-${floorNumber}`,
+    floorNumber,
+    authorName: node.dataset.pdfAuthor ?? '',
+    avatarUrl: avatar?.currentSrc || avatar?.src || '',
+    avatarSourcePath: avatar?.dataset.pdfSourcePath ?? '',
+    createdAt: node.querySelector<HTMLElement>('.print-time')?.innerText.trim() ?? '',
+    location: node.dataset.pdfLocation ?? '',
+    content,
+    contentImages,
+    contentFingerprint: normalizeTiebaKeyText(content) + '|' + contentImages.join('|'),
+  }
+}
+
+function freezeBaseFloorSnapshots(session: PdfCaptureSession) {
+  for (const floorNumber of getCapturedFloorNumbers(session)) {
+    const node = session.sections.get(`floor:${floorNumber}`)?.node
+    if (node && !session.baseFloorSnapshots.has(floorNumber)) {
+      session.baseFloorSnapshots.set(floorNumber, snapshotCapturedFloor(node, floorNumber))
+    }
+  }
+}
+
+function validatePdfCaptureIntegrity(
+  session: PdfCaptureSession,
+  controllerAbortedAt: number | null,
+  currentPhaseWhenAborted: string,
+) {
+  const before = session.floorNumbersBeforeExpansion
+  const after = session.floorNumbersAfterExpansion
+  const missingBaseFloorsAfterExpansion = before.filter((floor) => !after.includes(floor))
+  for (const floorNumber of before) {
+    const base = session.baseFloorSnapshots.get(floorNumber)
+    const node = session.sections.get(`floor:${floorNumber}`)?.node
+    if (!base || !node) continue
+    const final = snapshotCapturedFloor(node, floorNumber)
+    if (base.avatarUrl !== final.avatarUrl) {
+      session.avatarChangedFloors.push(floorNumber)
+      console.error('[PDF Export] floor avatar changed after reply expansion', {
+        floorNumber,
+        beforeAvatarUrl: base.avatarUrl,
+        afterAvatarUrl: final.avatarUrl,
+        avatarFingerprintBeforeExpansion: base.avatarUrl,
+        avatarFingerprintAfterExpansion: final.avatarUrl,
+      })
+    }
+    if (base.contentFingerprint !== final.contentFingerprint) session.contentChangedFloors.push(floorNumber)
+  }
+  if (missingBaseFloorsAfterExpansion.length > 0) {
+    console.error('[PDF Export] severe: floors disappeared after reply expansion', { missingBaseFloorsAfterExpansion })
+  }
+  console.info('[PDF Export] phase integrity', {
+    capturedFloorNumbersBeforeExpansion: before,
+    capturedFloorNumbersAfterExpansion: after,
+    lastCapturedFloorBeforeExpansion: before.at(-1) ?? null,
+    lastCapturedFloorAfterExpansion: after.at(-1) ?? null,
+    endMarkerVisibleBeforeExpansion: session.endMarkerVisibleBeforeExpansion,
+    endMarkerVisibleAfterExpansion: session.endMarkerVisibleAfterExpansion,
+    controllerAbortedAt,
+    currentPhaseWhenAborted: controllerAbortedAt ? currentPhaseWhenAborted : null,
+  })
+  console.info('[PDF Export] print integrity gate', {
+    floorCount: after.length,
+    capturedFloorNumbers: after,
+    lastCapturedFloor: after.at(-1) ?? null,
+    endMarkerVisible: session.endMarkerVisibleAfterExpansion,
+    missingBaseFloorsAfterExpansion,
+    avatarChangedFloors: session.avatarChangedFloors,
+    contentChangedFloors: session.contentChangedFloors,
+    unexpandedReplyFloors: session.unexpandedReplyNotices.map((item) => item.floorNumber),
+  })
+  const floor49Base = session.baseFloorSnapshots.get(49)
+  const floor49Node = session.sections.get('floor:49')?.node
+  if (floor49Base && floor49Node) {
+    const floor49Final = snapshotCapturedFloor(floor49Node, 49)
+    console.info('[PDF Export] floor 49 final integrity', {
+      floorNumber: 49,
+      authorName: floor49Base.authorName,
+      finalAvatarUrl: floor49Base.avatarUrl,
+      avatarSourcePath: floor49Base.avatarSourcePath,
+      avatarFingerprintBeforeExpansion: floor49Base.avatarUrl,
+      avatarFingerprintAfterExpansion: floor49Final.avatarUrl,
+      replyCountAfterExpansion: floor49Node.querySelectorAll('.print-reply').length,
+      contentChangedAfterExpansion: floor49Base.contentFingerprint !== floor49Final.contentFingerprint,
+      avatarChangedAfterExpansion: floor49Base.avatarUrl !== floor49Final.avatarUrl,
+    })
   }
 }
 
@@ -3480,6 +3634,7 @@ function refreshFinalUnexpandedNotices(session: PdfCaptureSession) {
     const floorRoot = findTiebaFloorRootForElement(candidate)
     const floorNumber = floorRoot ? extractTiebaFloorNumber(floorRoot) : null
     const label = normalizeTiebaExpandLabel(candidate)
+    if (session.exhaustedReplyFloors.has(floorNumber) && !/\d+/.test(label)) continue
     if (label) finalByFloor.set(floorNumber, { floorNumber, label, reason: 'remaining-after-final-live-dom-scan' })
   }
   session.unexpandedReplyNotices = Array.from(finalByFloor.values())
@@ -3493,6 +3648,14 @@ function mergeCapturedFloorSection(previous: HTMLElement, current: HTMLElement, 
       floorNumber,
       beforeContent,
       afterContent,
+    })
+  }
+
+  const beforeAvatarUrl = previous.querySelector<HTMLImageElement>('.print-floor-header .print-avatar')?.src ?? ''
+  const afterAvatarUrl = current.querySelector<HTMLImageElement>('.print-floor-header .print-avatar')?.src ?? ''
+  if (beforeAvatarUrl && afterAvatarUrl && beforeAvatarUrl !== afterAvatarUrl) {
+    console.error('[PDF Export] floor avatar changed after reply expansion', {
+      floorNumber, beforeAvatarUrl, afterAvatarUrl,
     })
   }
 
@@ -3660,8 +3823,10 @@ function createStaticPdfSection(source: HTMLElement, floor: number) {
   const author = findTiebaPrintAuthor(source, title, time)
   const badge = findTiebaPrintBadge(source)
   const isOriginalPoster = findTiebaOriginalPoster(source)
-  const avatar = findTiebaPrintAvatar(source)
   const authorSource = findTiebaPrintAuthorNode(source, author)
+  const avatar = floor > 0
+    ? findTiebaFloorHeaderAvatar(source, authorSource, floor)
+    : findTiebaPrintAvatar(source)
   const replyElements = floor > 0 ? findTiebaReplyElements(source, authorSource, avatar) : []
   const replyCount = replyElements.length
   const locationNode = findTiebaLocationNode(source, timeNode)
@@ -3709,6 +3874,7 @@ function createStaticPdfSection(source: HTMLElement, floor: number) {
     image.dataset.pdfSourcePath = getTiebaDomPath(avatar)
     header.appendChild(image)
   }
+  if (floor === 49) logTiebaFloorAvatarSelection(source, authorSource, avatar, floor, author)
   const authorInfo = document.createElement('div')
   authorInfo.className = 'print-author-info'
   if (title) {
@@ -3887,6 +4053,79 @@ function findTiebaPrintAvatar(source: HTMLElement) {
     .sort((left, right) => right.score - left.score)[0]?.image ?? null
 }
 
+function findTiebaFloorHeaderAvatar(
+  floorRoot: HTMLElement,
+  authorNode: HTMLElement | null,
+  floorNumber: number,
+) {
+  if (!authorNode) return null
+  const excludedSelector = [
+    '[class*="reply" i]', '[class*="comment" i]', '[class*="editor" i]',
+    '[class*="composer" i]', 'form', 'textarea', '[contenteditable="true"]',
+  ].join(',')
+  let authorHeader: HTMLElement | null = authorNode
+  for (let depth = 0; authorHeader && depth < 14; depth += 1) {
+    if (!authorHeader.closest(excludedSelector)) {
+      const images = Array.from(authorHeader.querySelectorAll<HTMLImageElement>('img'))
+        .filter((image) => !image.closest(excludedSelector))
+      const avatar = findTiebaPrintAvatarFromImages(images)
+      if (avatar && findNearestTiebaFloorNumber(avatar, floorRoot) === floorNumber) return avatar
+    }
+    if (authorHeader === floorRoot) break
+    authorHeader = authorHeader.parentElement
+  }
+  return null
+}
+
+function findTiebaPrintAvatarFromImages(images: HTMLImageElement[]) {
+  return images.map((image) => {
+    const rect = image.getBoundingClientRect()
+    const width = rect.width || image.naturalWidth
+    const height = rect.height || image.naturalHeight
+    const square = Math.abs(width - height) <= Math.max(width, height) * 0.35
+    const named = /avatar|portrait|user|head/i.test(`${image.className} ${image.alt}`)
+    return { image, width, height, score: (named ? 100 : 0) + (square ? 30 : 0) - Math.abs(width - 40) }
+  }).filter(({ image, width, height }) => Boolean(image.src) && width >= 20 && height >= 20 && width <= 160 && height <= 160)
+    .sort((left, right) => right.score - left.score)[0]?.image ?? null
+}
+
+function findNearestTiebaFloorNumber(element: Element, floorRoot: HTMLElement) {
+  let current: HTMLElement | null = element.parentElement
+  while (current) {
+    const markers = Array.from(current.querySelectorAll<HTMLElement>('*'))
+      .map((item) => /^第\s*(\d{1,6})\s*楼$/.exec((item.textContent ?? '').replace(/\s+/g, ' ').trim()))
+      .filter((match): match is RegExpExecArray => Boolean(match))
+    const numbers = Array.from(new Set(markers.map((match) => Number(match[1]))))
+    if (numbers.length === 1) return numbers[0]
+    if (current === floorRoot) break
+    current = current.parentElement
+  }
+  return extractTiebaFloorNumber(floorRoot)
+}
+
+function logTiebaFloorAvatarSelection(
+  floorRoot: HTMLElement,
+  authorNode: HTMLElement | null,
+  avatar: HTMLImageElement | null,
+  floorNumber: number,
+  authorName: string,
+) {
+  const parent = avatar?.parentElement ?? null
+  console.info('[PDF Export] floor avatar selection', {
+    floorNumber,
+    authorName,
+    selectedAvatarUrl: avatar?.currentSrc || avatar?.src || '',
+    avatarSourcePath: avatar ? getTiebaDomPath(avatar) : '',
+    avatarParentPath: parent ? getTiebaDomPath(parent) : '',
+    avatarNearestAuthorText: authorNode ? getTiebaFieldText(authorNode) : '',
+    avatarNearestFloorNumber: avatar ? findNearestTiebaFloorNumber(avatar, floorRoot) : null,
+    avatarInsideFloorHeader: Boolean(avatar && authorNode && authorNode.parentElement?.contains(avatar)),
+    avatarInsideReplies: Boolean(avatar?.closest('[class*="reply" i], [class*="comment" i]')),
+    avatarInsideComposer: Boolean(avatar?.closest('[class*="composer" i], form, textarea')),
+    avatarInsideEditor: Boolean(avatar?.closest('[class*="editor" i], [contenteditable="true"]')),
+  })
+}
+
 function findTiebaAuthorMetadataRoots(source: HTMLElement, avatar: HTMLImageElement | null) {
   const selectors = [
     '[class*="author" i]', '[class*="user-info" i]', '[class*="userinfo" i]',
@@ -3934,13 +4173,15 @@ function createTiebaPrintContent(
   }
   const items: Array<{ node: Node; element: HTMLElement }> = []
   const seenText = new Set<string>()
-  groups.forEach(({ node: firstNode, parts }) => {
-    const text = parts.join(' ').replace(/\s+/g, ' ').trim()
-    if (!text || seenText.has(text)) return
-    seenText.add(text)
-    const paragraph = document.createElement('p')
-    paragraph.textContent = text
-    items.push({ node: firstNode, element: paragraph })
+  groups.forEach(({ node: firstNode, parts }, block) => {
+    const lines = getTiebaContentLines(block, parts)
+    lines.forEach((text) => {
+      if (!text || seenText.has(text)) return
+      seenText.add(text)
+      const paragraph = document.createElement('p')
+      paragraph.textContent = text
+      items.push({ node: firstNode, element: paragraph })
+    })
   })
   source.querySelectorAll<HTMLImageElement>('img').forEach((image) => {
     if (
@@ -3969,6 +4210,26 @@ function createTiebaPrintContent(
   })
   items.forEach(({ element }) => content.appendChild(element))
   return content
+}
+
+function getTiebaContentLines(block: HTMLElement, parts: string[]) {
+  if (!block.querySelector('br')) {
+    const text = parts.join(' ').replace(/\s+/g, ' ').trim()
+    return text ? [text] : []
+  }
+  // innerText retains the author-authored <br> boundaries that textContent and
+  // whitespace normalization erase. Keep each visual source line as its own
+  // printable paragraph so the PDF mirrors the post instead of forming one blob.
+  const allowed = new Set(parts.map((part) => part.replace(/\s+/g, ' ').trim()).filter(Boolean))
+  const lines = block.innerText.split(/\n+/)
+    .map((line) => line.replace(/[\t ]+/g, ' ').trim())
+    .filter(Boolean)
+  const retained = lines.filter((line) => {
+    const normalized = line.replace(/\s+/g, ' ').trim()
+    if (allowed.has(normalized)) return true
+    return parts.some((part) => normalized.includes(part) || part.includes(normalized))
+  })
+  return retained.length > 0 ? retained : parts.map((part) => part.replace(/\s+/g, ' ').trim()).filter(Boolean)
 }
 
 function isInsideTiebaExcludedRoot(element: Element, roots: Set<HTMLElement>) {
@@ -4834,6 +5095,13 @@ function createPagePdfPrintRoot(captureSession: PdfCaptureSession) {
   if (captureSession.tieba && captureSession.sections.size > 0) {
     const documentNode = document.createElement('article')
     documentNode.className = 'deepseek-pdf-static-document'
+    if (!captureSession.floorLoadingCompleted || !captureSession.endMarkerVisibleBeforeExpansion) {
+      const warning = document.createElement('div')
+      warning.className = 'print-unexpanded-notice print-floor-loading-warning'
+      warning.textContent = `【帖子楼层未加载完整，本次 PDF 最后捕获至第 ${getLastCapturedFloor(captureSession)} 楼】`
+      documentNode.appendChild(warning)
+      console.warn(`[PDF Export] 楼层加载未完成，当前只保存到第 ${getLastCapturedFloor(captureSession)} 楼。`)
+    }
     Array.from(captureSession.sections.values())
       .sort((left, right) => left.order - right.order)
       .forEach((section) => {

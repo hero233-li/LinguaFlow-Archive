@@ -1,0 +1,59 @@
+:root {
+  font-family: Inter, -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", sans-serif;
+  color: #1c2335;
+  background: #f5f6fa;
+  font-synthesis: none;
+}
+
+* { box-sizing: border-box; }
+body { margin: 0; }
+button, input, select, textarea { font: inherit; }
+button { cursor: pointer; }
+button:disabled { cursor: not-allowed; opacity: .5; }
+
+.settings-shell { width: min(760px, calc(100% - 32px)); margin: 58px auto; }
+header { display: flex; align-items: center; gap: 16px; margin-bottom: 28px; }
+.settings-logo { display: grid; width: 54px; height: 54px; place-items: center; border-radius: 16px; color: white; font-size: 24px; font-weight: 800; background: linear-gradient(140deg, #275cf5, #7a46df); box-shadow: 0 10px 24px #5368dd40; }
+header p { margin: 0 0 4px; color: #6976c8; font-size: 11px; font-weight: 750; letter-spacing: .13em; }
+h1 { margin: 0; font-size: 28px; }
+
+.settings-card, .privacy-card { padding: 28px; border: 1px solid #e6e8ef; border-radius: 18px; background: white; box-shadow: 0 12px 34px #27304b0b; }
+.section-heading { display: flex; align-items: flex-start; justify-content: space-between; gap: 20px; padding-bottom: 22px; border-bottom: 1px solid #eef0f4; }
+h2 { margin: 0 0 6px; font-size: 20px; }
+.section-heading p { margin: 0; color: #7e8596; font-size: 13px; }
+.official-badge { flex: none; padding: 6px 10px; border-radius: 8px; color: #3c57c9; font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; background: #eef1ff; }
+
+.field { display: block; margin-top: 24px; }
+.field > span { display: block; margin-bottom: 8px; font-size: 13px; font-weight: 650; }
+.field input, .field select, .field textarea { width: 100%; padding: 0 13px; border: 1px solid #dfe2ea; border-radius: 11px; color: #21283b; outline: none; background: #fbfcfe; }
+.field input, .field select { height: 46px; }
+.field textarea { min-height: 120px; padding-top: 12px; padding-bottom: 12px; resize: vertical; line-height: 1.55; }
+.field input:focus, .field select:focus, .field textarea:focus { border-color: #5268e8; box-shadow: 0 0 0 3px #5268e814; }
+.key-input { position: relative; }
+.key-input input { padding-right: 62px; font-family: ui-monospace, SFMono-Regular, Menlo, monospace; }
+.key-input button { position: absolute; top: 7px; right: 7px; height: 32px; padding: 0 10px; border: 0; border-radius: 7px; color: #5265d6; background: #edf0ff; font-size: 12px; }
+.field small { display: block; margin-top: 7px; color: #9298a8; font-size: 11px; }
+.provider-divider { display: flex; align-items: center; gap: 10px; margin-top: 26px; padding-top: 22px; border-top: 1px solid #eef0f4; }
+.provider-divider strong { font-size: 14px; }
+.provider-divider span { color: #6583c7; font-size: 11px; }
+
+.notice { margin-top: 22px; padding: 11px 13px; border-radius: 9px; font-size: 12px; }
+.notice.success { color: #267153; background: #eaf8f1; }
+.notice.error { color: #a2434c; background: #fff0f1; }
+.notice.info { color: #4156ae; background: #edf0ff; }
+.actions { display: flex; flex-wrap: wrap; justify-content: flex-end; gap: 10px; margin-top: 26px; }
+.actions button { height: 42px; padding: 0 20px; border-radius: 10px; font-weight: 650; }
+.test-button { border: 1px solid #dfe2ea; color: #555e74; background: white; }
+.save-button { border: 0; color: white; background: linear-gradient(110deg, #315ff0, #674bdd); box-shadow: 0 8px 18px #5060cf30; }
+
+.privacy-card { margin-top: 16px; color: #697185; background: #fafbfe; box-shadow: none; }
+.privacy-card h3 { margin: 0 0 10px; color: #323a50; font-size: 14px; }
+.privacy-card p { margin: 7px 0; font-size: 12px; line-height: 1.7; }
+
+@media (max-width: 560px) {
+  .settings-shell { margin: 28px auto; }
+  .settings-card, .privacy-card { padding: 20px; }
+  .section-heading { flex-direction: column; }
+  .actions { flex-direction: column-reverse; }
+  .actions button { width: 100%; }
+}

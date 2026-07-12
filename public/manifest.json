@@ -1,0 +1,30 @@
+{
+  "manifest_version": 3,
+  "name": "译流归档 LinguaFlow Archive",
+  "description": "使用 Microsoft Translator 与 DeepSeek 翻译网页、视频字幕，并将长页面整理归档为 PDF。",
+  "version": "2.16.0",
+  "permissions": ["activeTab", "scripting", "storage"],
+  "host_permissions": [
+    "https://api.deepseek.com/*",
+    "https://api.cognitive.microsofttranslator.com/*"
+  ],
+  "optional_host_permissions": ["http://*/*", "https://*/*"],
+  "action": {
+    "default_title": "译流归档",
+    "default_popup": "popup.html"
+  },
+  "background": {
+    "service_worker": "assets/background.js",
+    "type": "module"
+  },
+  "options_page": "options.html",
+  "commands": {
+    "translate-current-page": {
+      "suggested_key": {
+        "default": "Alt+Shift+T",
+        "mac": "MacCtrl+Shift+T"
+      },
+      "description": "翻译当前页面"
+    }
+  }
+}

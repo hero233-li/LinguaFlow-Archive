@@ -3160,24 +3160,12 @@ async function expandAllNestedRepliesForPdf(
             elapsedMs: Date.now() - exportStartedAt,
             scrollY: window.scrollY,
           })
-          if (!clickTarget) {
-            actionStates.set(actionKey, { attempts: 2, status: 'failed' })
-            actions.push({
-              floorNumber,
-              buttonText,
-              beforeReplyCount: floorRoot ? countTiebaReplyItems(floorRoot) : 0,
-              afterReplyCount: floorRoot ? countTiebaReplyItems(floorRoot) : 0,
-              success: false,
-              timeout: false,
-              expandableButtonRemaining: 1,
-            })
-            continue
-          }
-          clickTarget.scrollIntoView({ block: 'center', behavior: 'instant' })
+          const effectiveClickTarget = clickTarget ?? candidate
+          effectiveClickTarget.scrollIntoView({ block: 'center', behavior: 'instant' })
           await waitForPdfDelay(120)
           const beforeReplyCount = floorRoot ? countTiebaReplyItems(floorRoot) : countTiebaReplyItems(document)
           const beforeFingerprints = floorRoot ? collectTiebaReplyFingerprints(floorRoot) : new Set<string>()
-          clickTarget.click()
+          effectiveClickTarget.click()
           clickedThisRound += 1
           let attempts = 1
           let change = await waitForTiebaReplyExpansionChange(
@@ -3192,7 +3180,7 @@ async function expandAllNestedRepliesForPdf(
           )
           if (!change.success && !signal.aborted) {
             attempts = 2
-            dispatchTiebaFullClick(clickTarget)
+            dispatchTiebaFullClick(effectiveClickTarget)
             change = await waitForTiebaReplyExpansionChange(
               floorRoot,
               replyContainer,
@@ -3235,8 +3223,9 @@ async function expandAllNestedRepliesForPdf(
             replyCountBefore: beforeReplyCount,
             replyCountAfter: afterReplyCount,
             expandableButtonRemaining: remainingForFloor,
-            clickTargetTag: clickTarget.tagName,
-            clickTargetClass: clickTarget.className?.toString() ?? '',
+            clickTargetTag: effectiveClickTarget.tagName,
+            clickTargetClass: effectiveClickTarget.className?.toString() ?? '',
+            clickTargetWasFallback: clickTarget === null,
             clickDispatched: true,
             addedReplyCount: change.addedFingerprints.length,
             addedFingerprints: change.addedFingerprints,

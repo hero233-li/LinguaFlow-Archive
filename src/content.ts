@@ -4196,210 +4196,237 @@ function findTiebaFloorHeaderRoot(
     }
     return floorRoot
 }
-
+const tiebaNestedReplyAreaSelector = [
+    '[data-reply-list]',
+    '[data-comment-list]',
+    '[data-lzl-list]',
+    '[class*="reply-list" i]',
+    '[class*="comment-list" i]',
+    '[class*="lzl-list" i]',
+    '[class*="sub-reply" i]',
+    '[class*="sub-comment" i]',
+    '[class*="nested-reply" i]',
+].join(',')
 function findTiebaFloorHeaderAvatar(
     options: {
         floorRoot: HTMLElement
-        floorHeader:
-            HTMLElement | null
-        authorNode:
-            HTMLElement | null
+        floorHeader: HTMLElement | null
+        authorNode: HTMLElement | null
         authorName: string
         floorNumber: number
-        timeNode:
-            HTMLElement | null
+        timeNode: HTMLElement | null
     },
 ) {
     const {
         floorRoot,
-        floorHeader,
         authorNode,
         authorName,
-        floorNumber,
         timeNode,
     } = options
 
-    const excludedSelector = [
-        '[class*="reply" i]',
-        '[class*="comment" i]',
-        '[class*="editor" i]',
-        '[class*="composer" i]',
-        'form',
-        'textarea',
-        '[contenteditable="true"]',
-    ].join(',')
-
     /*
-   * floorHeader 有头像时，
-   * 优先只搜索 Header。
-   *
-   * floorHeader 被误识别成日期等
-   * 小节点时，退回当前 floorRoot。
-   */
-    const searchRoot =
-        floorHeader &&
-        floorHeader.querySelector('img')
-            ? floorHeader
-            : floorRoot
+     * 不再依赖 floorHeader。
+     *
+     * capturePagePdfSections 已经把 floorRoot
+     * 定位为当前楼层，所以直接在当前楼层内，
+     * 根据“与作者位置的距离”寻找头像。
+     */
+    const anchor =
+        authorNode ??
+        timeNode
+
+    const anchorRect =
+        anchor?.getBoundingClientRect() ??
+        null
 
     const floorRect =
         floorRoot.getBoundingClientRect()
 
-    const anchorRect =
-        authorNode
-            ?.getBoundingClientRect()
-        ??
-        timeNode
-            ?.getBoundingClientRect()
-        ??
-        null
+    const candidates = Array.from(
+        floorRoot.querySelectorAll<HTMLImageElement>(
+            'img',
+        ),
+    )
+        .filter((image) => {
+            if (
+                !image.src &&
+                !image.currentSrc
+            ) {
+                return false
+            }
 
-    const images = Array.from(
-        searchRoot.querySelectorAll<
-            HTMLImageElement
-        >('img'),
-    ).filter((image) => {
-        if (
-            !image.src &&
-            !image.currentSrc
-        ) {
-            return false
-        }
+            /*
+             * 只排除真正的楼中楼列表。
+             *
+             * 不再使用：
+             * [class*="reply"]
+             * [class*="comment"]
+             *
+             * 因为主楼自身也可能带这些类名。
+             */
+            const nestedArea =
+                image.closest<HTMLElement>(
+                    tiebaNestedReplyAreaSelector,
+                )
 
-        const excluded =
-            image.closest<HTMLElement>(
-                excludedSelector,
+            if (
+                nestedArea &&
+                nestedArea !== floorRoot
+            ) {
+                return false
+            }
+
+            if (
+                image.closest(
+                    [
+                        'form',
+                        'textarea',
+                        '[contenteditable="true"]',
+                        '[class*="editor" i]',
+                        '[class*="composer" i]',
+                    ].join(','),
+                )
+            ) {
+                return false
+            }
+
+            const rect =
+                image.getBoundingClientRect()
+
+            const width =
+                rect.width ||
+                image.naturalWidth
+
+            const height =
+                rect.height ||
+                image.naturalHeight
+
+            const maximum =
+                Math.max(
+                    width,
+                    height,
+                )
+
+            const square =
+                maximum > 0 &&
+                Math.abs(
+                    width - height,
+                ) <= maximum * 0.4
+
+            return (
+                width >= 18 &&
+                height >= 18 &&
+                width <= 96 &&
+                height <= 96 &&
+                square
             )
+        })
+        .map((image) => {
+            const rect =
+                image.getBoundingClientRect()
 
-        if (
-            excluded &&
-            excluded !== floorRoot &&
-            excluded !== floorHeader
-        ) {
-            return false
-        }
+            const width =
+                rect.width ||
+                image.naturalWidth
 
-        const rect =
-            image.getBoundingClientRect()
+            const imageCenterY =
+                rect.top +
+                rect.height / 2
 
-        const width =
-            rect.width ||
-            image.naturalWidth
+            const anchorCenterY =
+                anchorRect
+                    ? anchorRect.top +
+                    anchorRect.height / 2
+                    : floorRect.top
 
-        const height =
-            rect.height ||
-            image.naturalHeight
+            const verticalDistance =
+                Math.abs(
+                    imageCenterY -
+                    anchorCenterY,
+                )
 
-        const maxSize =
-            Math.max(
-                width,
-                height,
-            )
+            const alt =
+                image.alt
+                    .replace(
+                        /\s+/g,
+                        ' ',
+                    )
+                    .trim()
 
-        const isSquare =
-            maxSize > 0 &&
-            Math.abs(
-                width - height,
-            ) <= maxSize * 0.35
+            const authorMatched =
+                Boolean(
+                    authorName &&
+                    (
+                        alt ===
+                        authorName ||
+                        alt.includes(
+                            authorName,
+                        )
+                    ),
+                )
 
-        /*
-     * 主楼头像应该是：
-     *
-     * 小尺寸；
-     * 接近正方形；
-     * 位于楼层顶部；
-     * 或接近作者、日期。
-     */
-        if (
-            width < 20 ||
-            height < 20 ||
-            width > 100 ||
-            height > 100 ||
-            !isSquare
-        ) {
-            return false
-        }
+            /*
+             * 正常 DOM 中头像通常位于作者名之前。
+             */
+            const beforeAuthor =
+                Boolean(
+                    authorNode &&
+                    (
+                        image.compareDocumentPosition(
+                            authorNode,
+                        ) &
+                        Node
+                            .DOCUMENT_POSITION_FOLLOWING
+                    ),
+                )
 
-        const relativeTop =
-            rect.top -
-            floorRect.top
+            const score =
+                (
+                    authorMatched
+                        ? 1000
+                        : 0
+                ) +
+                (
+                    beforeAuthor
+                        ? 180
+                        : 0
+                ) +
+                Math.max(
+                    0,
+                    350 -
+                    verticalDistance * 4,
+                ) -
+                Math.abs(
+                    width - 40,
+                ) * 2
 
-        const nearFloorTop =
-            relativeTop >= -20 &&
-            relativeTop <= 220
-
-        const nearAuthorMeta =
-            anchorRect
-                ? Math.abs(
-                rect.top -
-                anchorRect.top,
-            ) <= 110
-                : false
-
-        if (
-            !nearFloorTop &&
-            !nearAuthorMeta
-        ) {
-            return false
-        }
-
-        /*
-     * 当前函数本来就处于
-     * 当前 floorRoot 内。
-     *
-     * 楼层号识别成功时再校验；
-     * 不再因为新版 DOM 无独立
-     * “第 N 楼”节点而误删头像。
-     */
-        const nearestFloor =
-            findNearestTiebaFloorNumber(
+            return {
                 image,
-                floorRoot,
-            )
-
-        return (
-            !nearestFloor ||
-            nearestFloor === floorNumber
+                score,
+                verticalDistance,
+            }
+        })
+        .filter(
+            ({
+                 verticalDistance,
+             }) =>
+                verticalDistance <=
+                140,
         )
-    })
+        .sort(
+            (
+                left,
+                right,
+            ) =>
+                right.score -
+                left.score,
+        )
 
-    return findTiebaPrintAvatarFromImages(
-        images,
-        authorName,
-        authorNode,
+    return (
+        candidates[0]?.image ??
+        null
     )
 }
-
-function findTiebaPrintAvatarFromImages(
-    images: HTMLImageElement[],
-    authorName = '',
-    authorNode: HTMLElement | null = null,
-) {
-    return images.map((image) => {
-        const rect = image.getBoundingClientRect()
-        const width = rect.width || image.naturalWidth
-        const height = rect.height || image.naturalHeight
-        const square = Math.abs(width - height) <= Math.max(width, height) * 0.35
-        const named = /avatar|portrait|user|head/i.test(`${image.className} ${image.alt}`)
-        const alt = image.alt.replace(/\s+/g, ' ').trim()
-        const authorMatch = Boolean(authorName && (alt === authorName || alt.includes(authorName)))
-        const sameRow = Boolean(authorNode && image.parentElement?.parentElement?.contains(authorNode))
-        const visible = rect.width > 0 && rect.height > 0
-        return {
-            image,
-            width,
-            height,
-            score: (authorMatch ? 220 : 0) + (named ? 100 : 0) + (square ? 45 : 0) +
-                (sameRow ? 30 : 0) + (visible ? 15 : 0) - Math.abs(width - 40),
-        }
-    }).filter(({
-                   image,
-                   width,
-                   height
-               }) => Boolean(image.src || image.currentSrc) && width >= 20 && height >= 20 && width <= 100 && height <= 100)
-        .sort((left, right) => right.score - left.score)[0]?.image ?? null
-}
-
 function findNearestTiebaFloorNumber(element: Element, floorRoot: HTMLElement) {
     let current: HTMLElement | null = element.parentElement
     while (current) {
@@ -4601,7 +4628,10 @@ function extractTiebaContentBlocks(
                 inlineNodes.push(child)
                 continue
             }
-            if (child instanceof HTMLElement && blockTags.has(child.tagName)) {
+            if (
+                child instanceof HTMLElement &&
+                isVisualBlock(child)
+            ) {
                 flushInline()
                 processBlock(child)
                 continue
@@ -4808,8 +4838,24 @@ function findTiebaReplyContentSource(
     const candidates = Array.from(source.querySelectorAll<HTMLElement>(selectors))
         .filter((element) => {
             if (avatar && element.contains(avatar)) return false
-            for (const excluded of excludedRoots) {
-                if (element === excluded || element.contains(excluded) || excluded.contains(element)) return false
+            for (
+                const excluded
+                of excludedRoots
+                ) {
+                /*
+                 * 当前候选本身位于被排除区域内，
+                 * 才排除。
+                 *
+                 * 候选包含楼中楼时不能直接排除，
+                 * 后续 extractTiebaContentBlocks
+                 * 会跳过对应楼中楼节点。
+                 */
+                if (
+                    element === excluded ||
+                    excluded.contains(element)
+                ) {
+                    return false
+                }
             }
             return true
         })
@@ -4857,12 +4903,79 @@ function getTiebaDomPath(element: Element) {
     }
     return parts.join(' > ')
 }
+function isTiebaPrintUiText(
+    text: string,
+) {
+    const normalized =
+        text
+            .replace(
+                /\s+/g,
+                '',
+            )
+            .toLowerCase()
 
-function isTiebaPrintUiText(text: string) {
-    const normalized = text.replace(/\s+/g, '').toLowerCase()
-    return /^(?:点赞|赞|回复|转发|收藏|关注|取消关注|更多|展开|收起|只看楼主|全部回复|正序|倒序|发帖|发布|分享|举报|删除|编辑|reply|like|share|follow|more)$/.test(normalized) ||
-        /^(?:展开|查看|加载)\d*条?(?:回复|评论)$/.test(normalized) ||
-        /^第\d+楼$/.test(normalized) || /^20\d{2}[-/.年]/.test(normalized)
+    if (!normalized) {
+        return true
+    }
+
+    /*
+     * 支持：
+     *
+     * 赞
+     * 回复
+     * 赞回复
+     * 点赞回复
+     * 回复赞
+     */
+    if (
+        /^(?:(?:点赞|赞|回复|转发|收藏|关注|取消关注|更多|展开|收起|分享|举报|删除|编辑)){1,8}$/
+            .test(
+                normalized,
+            )
+    ) {
+        return true
+    }
+
+    if (
+        /^(?:展开|查看|加载)\d*条?(?:回复|评论)$/
+            .test(
+                normalized,
+            )
+    ) {
+        return true
+    }
+
+    /*
+     * 支持：
+     *
+     * 第32楼
+     * 第32楼2014-10-20
+     * 第32楼2014-10-20北京
+     */
+    if (
+        /^第\d+楼(?:[·•]?\d{4}[-/.年]\d{1,2}(?:[-/.月]\d{1,2}日?)?(?:[^\d]{0,12})?)?$/
+            .test(
+                normalized,
+            )
+    ) {
+        return true
+    }
+
+    if (
+        /^20\d{2}[-/.年]/
+            .test(
+                normalized,
+            )
+    ) {
+        return true
+    }
+
+    return (
+        /^(?:只看楼主|全部回复|正序|倒序|发帖|发布|reply|like|share|follow|more)$/
+            .test(
+                normalized,
+            )
+    )
 }
 
 function logPagePdfDiagnostics(session: PdfCaptureSession) {

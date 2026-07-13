@@ -1,4 +1,4 @@
-export type TranslationMode = 'page' | 'comment' | 'subtitle' | undefined
+export type TranslationMode = 'page' | 'social-comment' | 'comment' | 'subtitle' | undefined
 
 export function translationNeedsQualityUpgrade(
   source: string,
@@ -44,6 +44,7 @@ export function shouldUseDeepSeekForQuality(
   const hasDomainEvidence = /(?:^|[;\n])(?:community|url_topic|media_alt|article_label|section|post_title):/i.test(context)
   const likelyProperNoun = hasLikelyProperNoun(value)
   const ambiguousDomainTerm = hasAmbiguousDomainTerm(value)
+  if (mode === 'social-comment' && isGamingSocialCommentContext(context)) return true
   if (mode === 'page' && semanticContentTitle) return true
   if (mode === 'page' && semanticTaxonomyLabel) return true
   if (mode === 'page' && length >= 240) risk += 3
@@ -53,6 +54,8 @@ export function shouldUseDeepSeekForQuality(
   if (/\b[A-Z][a-z]+(?:\s+[A-Z][a-z]+)+\b/.test(value)) risk += mode === 'page' ? 1 : 3
   if (/\b(?:Central Perk|Friends)\b/i.test(value)) risk += 3
   if (/\b(?:ain't|gonna|wanna|gotta|kinda|sorta|dunno|y'all|low-key|high-key)\b/i.test(value)) risk += 2
+  if (/\b(?:dawg|bro|bruh|lol|lmao|overcapped?|crit(?:ical)?(?:\s+(?:rate|damage))?|circlet|constellation)\b/i.test(value)) risk += 2
+  if (/\b(?:cr|cd|def|em|c\d|a\d)\b/i.test(value)) risk += 2
   if (/\b(?:would have|could have|should have|can't believe|fighting for|give me a break|you know what)\b/i.test(value)) risk += 2
   if (
     mode !== 'page' &&
@@ -77,8 +80,13 @@ export function shouldUseDeepSeekForQuality(
   ) risk += 1
   if (mode === 'subtitle' && !/[.!?。！？]["”’']?$/.test(value)) risk += 1
 
-  const threshold = mode === 'comment' ? 2 : mode === 'subtitle' ? 3 : 5
+  const threshold = mode === 'comment' || mode === 'social-comment' ? 2 : mode === 'subtitle' ? 3 : 5
   return risk >= threshold
+}
+
+export function isGamingSocialCommentContext(context: string) {
+  return /(?:^|[;\n])domain:game(?:;|$)/i.test(context) ||
+    /(?:^|[;\n])community:[^;\n]*(?:genshin|honkai|starrail|zenless|gaming|mains?|impact)/i.test(context)
 }
 
 export function inferAutomaticProtectedTerms(text: string, context: string) {
@@ -162,7 +170,7 @@ function hasLikelyProperNoun(value: string) {
 }
 
 function hasAmbiguousDomainTerm(value: string) {
-  return /\b(?:bug|bugs|buff(?:ed|s|ing)?|nerf(?:ed|s|ing)?|skin(?:s)?|leak(?:ed|s|ing)?|banner|pulls?|rerun|kit|build|mains?|meta|proc|rolls?|drops?|tank|carry|support|patch|reset|cache|cached|curl|tokens?|prompt|reasoning|thinking|model|agent|commit|branch|release|security|option|futures?|shares?|equity|bond|yield|margin|claim|appeal|case|charge|draft|issue|trial|clinical|review|paper|framework|library|runtime)\b/i.test(
+  return /\b(?:bug|bugs|buff(?:ed|s|ing)?|nerf(?:ed|s|ing)?|skin(?:s)?|leak(?:ed|s|ing)?|banner|pulls?|rerun|kit|build|mains?|meta|proc|rolls?|drops?|tank|carry|support|patch|overcapped?|crit(?:ical)?|circlet|constellation|reset|cache|cached|curl|tokens?|prompt|reasoning|thinking|model|agent|commit|branch|release|security|option|futures?|shares?|equity|bond|yield|margin|claim|appeal|case|charge|draft|issue|trial|clinical|review|paper|framework|library|runtime)\b/i.test(
     value,
   )
 }

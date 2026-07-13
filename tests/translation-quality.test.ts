@@ -4,6 +4,7 @@ import test from 'node:test'
 import {
   createTermPattern,
   inferAutomaticProtectedTerms,
+  isGamingSocialCommentContext,
   shouldUseDeepSeekForQuality,
   translationNeedsQualityUpgrade,
 } from '../src/translation-quality.ts'
@@ -50,6 +51,36 @@ test('routes slang-heavy comments through the quality provider', () => {
       "I ain't gonna believe they did this...",
       'comment',
       'video:Genshin Impact',
+    ),
+    true,
+  )
+})
+
+test('routes Reddit gaming reply chains through the social comment quality path', () => {
+  const context =
+    'type:social-comment;platform:reddit;community:Genshin_Impact;domain:game;depth:2;' +
+    'parent:You are sitting at 130 crit rate dawg;post_title:Zibai build discussion'
+  const comments = [
+    "You're MASSIVELY overcapped on Crit rate. By like over 30%",
+    "You're sitting at 130 crit rate dawg 😭 replace that circlet with a crit damage one",
+    "How is it 130? It's overcapped but how is it 130? NightSky gives 30, Harbinger gives 28.",
+    "C6 Illuga gives 10 cr so it's 127cr. But saying 130cr feels better lol",
+    'C6 Illuga gives 10 crit actually, the values stated in the description replace the old values of the A6.',
+    "WHAT SO MY ZIBAI'S BEEN RUNNING ON 95 CR THIS WHOLE TIME?? 😭😭😭",
+  ]
+
+  assert.equal(isGamingSocialCommentContext(context), true)
+  for (const comment of comments) {
+    assert.equal(shouldUseDeepSeekForQuality(comment, 'social-comment', context), true, comment)
+  }
+})
+
+test('recognizes game abbreviations as high-risk social comment language', () => {
+  assert.equal(
+    shouldUseDeepSeekForQuality(
+      'Swap to a CD circlet; it only needs DEF and EM.',
+      'social-comment',
+      'type:social-comment;platform:reddit',
     ),
     true,
   )

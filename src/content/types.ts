@@ -1,6 +1,7 @@
 export type TranslationItem = { id: number; text: string; context?: string }
 export type PageNode = { id: number; node: Text; original: string }
 export type PageTextBinding = { node: Text; original: string; segmentId: string }
+export type PageTranslationMode = 'page' | 'social-comment'
 export type PageBlock = {
     id: number
     root: HTMLElement
@@ -9,6 +10,7 @@ export type PageBlock = {
     bindings: PageTextBinding[]
     context: string
     priority: number
+    translationMode: PageTranslationMode
 }
 export type TranslationStrategy = 'deepseek' | 'microsoft' | 'hybrid'
 export type DisplayMode = 'bilingual' | 'original' | 'translated'

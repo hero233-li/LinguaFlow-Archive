@@ -222,12 +222,13 @@ export async function translatePage(
             translationStage: 'draft' | 'final',
             countProgress: boolean,
         ) => {
+            const translationMode = batch[0]?.translationMode ?? 'page'
             const response = (await chrome.runtime.sendMessage({
                 type: 'TRANSLATE_BATCH',
                 items: batch.map(({id, original, context}) => ({id, text: original, context})),
                 sourceLanguage,
                 targetLanguage,
-                translationMode: 'page',
+                translationMode,
                 translationStage,
                 textType: 'html',
                 reuseMicrosoftCache: !countProgress && translationStage === 'final',
@@ -312,18 +313,42 @@ export async function translatePage(
         const backgroundResult = await backgroundFilterPromise
         skipped += backgroundResult.skipped
         completed += backgroundResult.skipped
+        const directQualityBackgroundBlocks =
+            translationStrategy === 'hybrid'
+                ? backgroundResult.blocks.filter((block) =>
+                    shouldTranslatePageBlockWithQualityFirst(block),
+                )
+                : []
+        const directQualityBackgroundIds = new Set(
+            directQualityBackgroundBlocks.map((block) => block.id),
+        )
+        const draftBackgroundBlocks =
+            translationStrategy === 'hybrid'
+                ? backgroundResult.blocks.filter((block) => !directQualityBackgroundIds.has(block.id))
+                : backgroundResult.blocks
         const backgroundBatches = createPageBatches(
-            [...backgroundResult.blocks].sort(
+            [...draftBackgroundBlocks].sort(
                 (left, right) => left.priority - right.priority || left.id - right.id,
             ),
             translationStrategy,
         )
+        const qualityBackgroundBatches = createPageBatches(
+            [...directQualityBackgroundBlocks].sort(
+                (left, right) => left.priority - right.priority || left.id - right.id,
+            ),
+            'deepseek',
+        )
         await refinementPromise
         if (location.href === translationUrl) {
             const backgroundStage = translationStrategy === 'hybrid' ? 'draft' : 'final'
-            await runConcurrentPageBatches(backgroundBatches, configuredWorkers, (batch) =>
-                processBatch(batch, backgroundStage, true),
-            )
+            await Promise.all([
+                runConcurrentPageBatches(qualityBackgroundBatches, 2, (batch) =>
+                    processBatch(batch, 'final', true),
+                ),
+                runConcurrentPageBatches(backgroundBatches, configuredWorkers, (batch) =>
+                    processBatch(batch, backgroundStage, true),
+                ),
+            ])
         }
     } catch (error) {
         await saveLastTranslationUsage(usage, providers)
@@ -348,9 +373,10 @@ export async function translatePage(
 }
 
 function shouldTranslatePageBlockWithQualityFirst(block: PageBlock) {
-    return /(?:^|;)type:(?:social-post-title|article-title|social-post-flair)(?:;|$)/i.test(
-        block.context,
-    )
+    return block.translationMode === 'social-comment' ||
+        /(?:^|;)type:(?:social-post-title|article-title|social-post-flair)(?:;|$)/i.test(
+            block.context,
+        )
 }
 
 export function emptyUsage(): UsageBreakdown {
@@ -624,6 +650,7 @@ function collectPageBlocks(onlyUntranslated = false): PageBlock[] {
                 bindings: chunk,
                 context: '',
                 priority: getPageBlockPriority(chunk[0].node.parentElement ?? blockRoot),
+                translationMode: 'page',
             })
             chunk = []
             chunkCharacters = 0
@@ -641,6 +668,7 @@ function collectPageBlocks(onlyUntranslated = false): PageBlock[] {
 
     blocks.forEach((block, index) => {
         block.context = buildPageBlockContext(block, blocks[index - 1], blocks[index + 1])
+        if (isSocialCommentBlock(block)) block.translationMode = 'social-comment'
     })
     return blocks
 }
@@ -677,6 +705,8 @@ function buildPageBlockContext(
     next?: PageBlock,
 ) {
     const anchor = block.bindings[0]?.node.parentElement ?? block.root
+    const socialCommentRoot = findSocialCommentRoot(anchor)
+    const parentCommentRoot = findParentSocialCommentRoot(socialCommentRoot)
     const article = anchor.closest<HTMLElement>('article')
     const heading = anchor.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, [role="heading"]')
     const links = article ? Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href]')) : []
@@ -710,34 +740,40 @@ function buildPageBlockContext(
     const titleEvidence = Boolean(
         heading || linkedToPost || matchesPageTopic || urlTopicMatchesText(urlTopic, block.sourceText),
     )
-    const community = articleCommunity || (matchesPageTopic || isPostFlair ? pageCommunity : '')
+    const community = articleCommunity ||
+        (socialCommentRoot || matchesPageTopic || isPostFlair ? pageCommunity : '')
     const isPostTitle = Boolean(
         community && titleEvidence && (article || heading || matchesPageTopic),
     )
     const isArticleTitle = Boolean(!community && article && titleEvidence)
     const isAnyTitle = isPostTitle || isArticleTitle || Boolean(heading)
     const articleLabel = article?.getAttribute('aria-label')?.trim()
+    const socialPostTitle = socialCommentRoot ? findRedditPostTitle() : ''
     const sectionHeading = block.root
         .closest('article, section, main')
         ?.querySelector<HTMLElement>('h1, h2, h3, [role="heading"]')
         ?.textContent?.trim()
     const details = [
-        isUserIdentifier
-            ? 'type:user-identifier'
-            : isPostFlair
-                ? 'type:social-post-flair'
-                : isPostTitle
-                    ? 'type:social-post-title'
-                    : isArticleTitle
-                        ? 'type:article-title'
-                        : article
-                            ? 'type:article-content'
-                            : heading
-                                ? 'type:heading'
-                                : '',
+        socialCommentRoot
+            ? 'type:social-comment'
+            : isUserIdentifier
+                ? 'type:user-identifier'
+                : isPostFlair
+                    ? 'type:social-post-flair'
+                    : isPostTitle
+                        ? 'type:social-post-title'
+                        : isArticleTitle
+                            ? 'type:article-title'
+                            : article
+                                ? 'type:article-content'
+                                : heading
+                                    ? 'type:heading'
+                                    : '',
         community ? `community:${community}` : '',
         userIdentifier ? `identifier:${userIdentifier}` : '',
-        relatedPostTitle ? `post_title:${relatedPostTitle.slice(0, 100)}` : '',
+        relatedPostTitle || socialPostTitle
+            ? `post_title:${(relatedPostTitle || socialPostTitle).slice(0, 140)}`
+            : '',
         articleLabel ? `article_label:${articleLabel.slice(0, 70)}` : '',
         contextualUrl ? `source_host:${safeHostname(contextualUrl)}` : '',
         urlTopic ? `url_topic:${urlTopic}` : '',
@@ -745,15 +781,79 @@ function buildPageBlockContext(
         sectionHeading && !sameCompactText(sectionHeading, block.sourceText)
             ? `section:${sectionHeading.slice(0, 70)}`
             : '',
+        socialCommentRoot ? 'platform:reddit' : '',
+        socialCommentRoot && isGamingCommunityContext(pageCommunity, pageTopic)
+            ? 'domain:game'
+            : '',
+        socialCommentRoot ? `depth:${getSocialCommentDepth(socialCommentRoot)}` : '',
+        parentCommentRoot
+            ? `parent:${extractSocialCommentText(parentCommentRoot).slice(0, 220)}`
+            : '',
     ].filter(Boolean)
-    const remaining = Math.max(0, 360 - details.join(';').length)
+    const contextLimit = socialCommentRoot ? 760 : 360
+    const remaining = Math.max(0, contextLimit - details.join(';').length)
     if (!isAnyTitle && remaining > 40) {
         const previousText = previous?.sourceText.trim().slice(-70)
         const nextText = next?.sourceText.trim().slice(0, 70)
         if (previousText) details.push(`previous:${previousText}`)
         if (nextText) details.push(`next:${nextText}`)
     }
-    return details.join(';').slice(0, 360)
+    return details.join(';').slice(0, contextLimit)
+}
+
+const socialCommentSelector = [
+    'shreddit-comment',
+    '[data-comment-id]',
+    'article[aria-label*="comment" i]',
+].join(',')
+
+function findSocialCommentRoot(element: HTMLElement) {
+    if (!/(?:^|\.)reddit\.com$/i.test(location.hostname)) return null
+    return element.closest<HTMLElement>(socialCommentSelector) ??
+        element.closest<HTMLElement>('[data-testid="comment"]')
+}
+
+function findParentSocialCommentRoot(commentRoot: HTMLElement | null) {
+    return commentRoot?.parentElement?.closest<HTMLElement>(socialCommentSelector) ?? null
+}
+
+function getSocialCommentDepth(commentRoot: HTMLElement) {
+    let depth = 0
+    let current = findParentSocialCommentRoot(commentRoot)
+    while (current && depth < 12) {
+        depth += 1
+        current = findParentSocialCommentRoot(current)
+    }
+    return depth
+}
+
+function extractSocialCommentText(commentRoot: HTMLElement) {
+    const clone = commentRoot.cloneNode(true) as HTMLElement
+    const body = clone.querySelector<HTMLElement>('[slot="comment"], [data-testid="comment"]') ?? clone
+    body.querySelectorAll(socialCommentSelector).forEach((nested) => nested.remove())
+    body.querySelectorAll('button, [role="button"], time, faceplate-number').forEach((node) => node.remove())
+    return (body.textContent ?? '').replace(/\s+/g, ' ').trim()
+}
+
+function findRedditPostTitle() {
+    const title = document.querySelector<HTMLElement>(
+        'shreddit-post h1[slot="title"], h1[slot="title"], [data-testid="post-title"], h1[aria-label^="Post Title:"]',
+    )
+    return title?.getAttribute('aria-label')?.replace(/^Post Title:\s*/i, '').trim() ||
+        title?.textContent?.replace(/\s+/g, ' ').trim() ||
+        document.querySelector<HTMLMetaElement>('meta[property="og:title"]')?.content?.trim() ||
+        ''
+}
+
+function isGamingCommunityContext(community: string, pageTopic: string) {
+    return /(?:genshin|honkai|starrail|zenless|gaming|mains?|impact)/i.test(
+        `${community} ${pageTopic}`,
+    )
+}
+
+function isSocialCommentBlock(block: PageBlock) {
+    const anchor = block.bindings[0]?.node.parentElement ?? block.root
+    return Boolean(findSocialCommentRoot(anchor))
 }
 
 function extractUserIdentifier(href: string) {
@@ -956,12 +1056,13 @@ async function refineVisiblePageQuality() {
     try {
         const batches = createPageBatches(visibleDraftBlocks, 'hybrid')
         await runConcurrentPageBatches(batches, 2, async (batch) => {
+            const translationMode = batch[0]?.translationMode ?? 'page'
             const response = (await chrome.runtime.sendMessage({
                 type: 'TRANSLATE_BATCH',
                 items: batch.map(({id, original, context}) => ({id, text: original, context})),
                 sourceLanguage: settings.sourceLanguage,
                 targetLanguage: settings.targetLanguage,
-                translationMode: 'page',
+                translationMode,
                 translationStage: 'final',
                 textType: 'html',
                 reuseMicrosoftCache: true,
@@ -1072,6 +1173,7 @@ function createPageBatches(blocks: PageBlock[], strategy: TranslationStrategy) {
     let batch: PageBlock[] = []
     let chars = 0
     let batchPriority = blocks[0]?.priority ?? 2
+    let batchTranslationMode = blocks[0]?.translationMode ?? 'page'
     const providerLimits =
         strategy === 'microsoft'
             ? {maxItems: 160, maxChars: 16_000}
@@ -1080,11 +1182,15 @@ function createPageBatches(blocks: PageBlock[], strategy: TranslationStrategy) {
                 : {maxItems: 80, maxChars: 10_000}
 
     for (const block of blocks) {
-        if (batch.length > 0 && block.priority !== batchPriority) {
+        if (
+            batch.length > 0 &&
+            (block.priority !== batchPriority || block.translationMode !== batchTranslationMode)
+        ) {
             batches.push(batch)
             batch = []
             chars = 0
             batchPriority = block.priority
+            batchTranslationMode = block.translationMode
         }
         const foreground = block.priority === 0 && batches.length < 3
         const maxItems = foreground ? 8 : providerLimits.maxItems

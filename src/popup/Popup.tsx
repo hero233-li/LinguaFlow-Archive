@@ -441,6 +441,30 @@ function Popup() {
     }
   }
 
+  const openImageExport = async () => {
+    setStatus('working')
+    setMessage('正在打开图片选择器…')
+    try {
+      const tabId = await getActiveTabId()
+      await ensureContentScript(tabId)
+      const url = chrome.runtime.getURL(`image-export.html?tabId=${tabId}`)
+      console.info('[Image Export] popup opening view', { tabId, url })
+      await chrome.windows.create({
+        url,
+        type: 'popup',
+        width: 1040,
+        height: 780,
+        focused: true,
+      })
+      setStatus('success')
+      setMessage('图片选择器已打开')
+      window.close()
+    } catch (error) {
+      setStatus('error')
+      setMessage(toFriendlyError(error))
+    }
+  }
+
   const loadBalance = async (force: boolean) => {
     setBalanceLoading(true)
     setBalanceError('')
@@ -620,19 +644,36 @@ function Popup() {
         </button>
       </div>
 
-      <section className="pdf-export-card" aria-label="导出页面为 PDF">
-        <div>
-          <strong>导出长页面 PDF</strong>
-          <span>自动加载评论，保留当前原文/译文显示</span>
+      <section className="export-tools" aria-label="页面导出工具">
+        <span className="export-tools-label">导出</span>
+        <div className="export-tool-row">
+          <div>
+            <strong>长页面 PDF</strong>
+            <span>自动加载评论，保留当前原文/译文显示</span>
+          </div>
+          <button
+            type="button"
+            className="export-tool-button"
+            disabled={!ready || status === 'working'}
+            onClick={() => void exportPagePdf()}
+          >
+            {exportingPdf ? '准备中…' : '导出 PDF'}
+          </button>
         </div>
-        <button
-          type="button"
-          className="pdf-export-button"
-          disabled={!ready || status === 'working'}
-          onClick={() => void exportPagePdf()}
-        >
-          {exportingPdf ? '准备中…' : '导出 PDF'}
-        </button>
+        <div className="export-tool-row image-export-row">
+          <div>
+            <strong>页面原图</strong>
+            <span>选择正文图片，过滤头像与表情，打包为 ZIP</span>
+          </div>
+          <button
+            type="button"
+            className="export-tool-button"
+            disabled={!ready || status === 'working'}
+            onClick={() => void openImageExport()}
+          >
+            选择图片
+          </button>
+        </div>
       </section>
 
       <section className="usage-card" aria-label="Token 与费用统计">

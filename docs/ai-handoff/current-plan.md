@@ -1,8 +1,17 @@
-# 网页图片导出第一阶段：当前调用链调查与实施计划
+# 网页图片导出第一阶段：调用链调查与实施记录
 
 ## 0. 文档范围
 
-本阶段只规划“网页图片导出”，不实施代码，不接入 macOS 相册、GitHub 上传或其他云端服务。
+本阶段已按 2026-07-13 审查结论实施“网页图片导出”，未接入 macOS 相册、GitHub 上传或其他云端服务。
+
+实施状态：
+
+- 已新增独立 `ImageExportView`，Popup 只负责打开；
+- Content Script 只负责长页面 DOM 扫描和候选元数据；
+- View 负责可选域权限、原图 fetch、响应签名校验、ZIP 和保存；
+- Background、数据库、PDF 原图 resolver 和 Manifest 权限保持不变；
+- 已通过 14 项图片导出测试、11 项翻译/Reddit 测试、类型检查和生产构建；
+- 以下第 1～3 节保留实施前调查基线，第 4 节以后描述最终采用的职责边界。
 
 目标流程：
 
@@ -33,12 +42,13 @@
 | --- | --- | --- |
 | React Popup | `popup.html` → `src/popup/main.tsx` → `src/popup/Popup.tsx` | 用户操作入口、状态展示、向活动标签页发消息 |
 | Content Script | `src/content.ts` | 页面 DOM 权限、翻译与 PDF 消息路由 |
+| Image Export View | `image-export.html` → `src/image-export/main.tsx` → `src/image-export/ImageExportView.tsx` | 图片选择、权限、原图下载、校验、ZIP 和保存 |
 | Background Service Worker | `src/background.ts` | 翻译 API、余额、缓存、动态内容脚本注册 |
 | PDF 子系统 | `src/pdf/index.ts`、`src/pdf/tieba.ts`、`src/pdf/print.ts` | 长页面加载、贴吧楼层捕获、打印页面生成 |
 | Chrome Storage | `chrome.storage.local` | 设置、余额缓存、翻译用量 |
 | IndexedDB | `deepseek-translator-cache/translations` | 仅保存翻译缓存，与图片无关 |
 
-Vite 当前只有四个构建入口：`popup`、`options`、`background`、`content`。不存在图片选择器独立页面。
+Vite 当前有五个构建入口：`popup`、`options`、`imageExport`、`background`、`content`。
 
 扩展当前权限只有：
 
@@ -194,18 +204,11 @@ type ImageCandidate = {
 - `setTimeout`、`AbortController`；
 - Background Service Worker 的消息回调。
 
-图片导出需要显式的内存任务状态：
+图片导出只需要由 View 管理简单状态，不建立 Task/Job 类：
 
-```text
-idle
-→ scanning
-→ selecting
-→ requesting-permission
-→ downloading
-→ deduplicating
-→ zipping
-→ saving
-→ success / partial-failure / error / cancelled
+```ts
+type ExportStatus = 'scanning' | 'ready' | 'exporting' | 'success' | 'error'
+type ExportPhase = 'permission' | 'downloading' | 'zipping' | 'saving'
 ```
 
 不建议让长时间 ZIP 任务只依赖浏览器工具栏 Popup，因为 Popup 失焦后会销毁。推荐在独立扩展页面中执行选择、下载和压缩；Content Script 只负责 DOM 扫描。
@@ -226,7 +229,7 @@ idle
 | --- | --- |
 | `src/image-export/scanner.ts` | 扫描 DOM、识别正文区域、增量收集长页面图片 |
 | `src/image-export/original-image-resolver.ts` | 生成、排序和解释原图候选，不负责 UI |
-| `src/image-export/deduplicate.ts` | URL 级预去重和下载后内容哈希去重 |
+| `src/image-export/deduplicate.ts` | 合并同一 DOM 图片候选、规范化原图 URL 并按规范 URL 去重 |
 | `src/image-export/filename.ts` | 安全文件名、扩展名、序号和冲突处理 |
 | `src/image-export/types.ts` | 消息 DTO、候选、进度、失败结果 |
 
@@ -249,7 +252,7 @@ record: { key, text, updatedAt }
 - 扫描结果只在当前导出会话内存在；
 - ZIP 完成后释放 Blob 和 ArrayBuffer；
 - 不保存网页 Cookie、图片二进制或长期 URL 历史；
-- 去重集合和 SHA-256 只保存在内存。
+- URL 去重集合只保存在内存。
 
 如后续需要跨会话“已导出”标识，再单独设计 IndexedDB，不纳入第一阶段。
 
@@ -269,8 +272,9 @@ record: { key, text, updatedAt }
 2. `chrome.permissions.request()`：按所选图片来源域申请可选 host permission；
 3. `fetch()`：获取原图字节；
 4. ZIP 库：建议使用轻量 `fflate`，当前仓库没有 ZIP 依赖；
-5. `chrome.downloads.download()` 或扩展页面下载 Blob；
-6. Manifest 需要新增 `downloads` 权限。
+5. 独立 View 通过 Blob URL 和临时 `<a download>` 触发 ZIP 保存。
+
+第一阶段不增加 `downloads` 权限，Background Service Worker 不参与图片下载或 ZIP。
 
 第一阶段不调用：
 
@@ -281,13 +285,14 @@ record: { key, text, updatedAt }
 
 ### 2.10 现有测试
 
-仓库只有：
+仓库当前有：
 
 ```text
 tests/translation-quality.test.ts
+tests/reddit-context.test.ts
 ```
 
-它只测试翻译质量路由、术语保护和质量门槛。
+它们测试翻译质量路由、术语保护、质量门槛以及 Reddit 评论 DOM 父子上下文，与图片导出无关。
 
 当前没有：
 
@@ -326,30 +331,29 @@ tests/translation-quality.test.ts
 3. 未记录候选来源和置信度，UI 无法解释“为什么认为这是原图”。
 4. 未验证响应 MIME、实际尺寸或字节数。
 5. 未处理同一 CDN 的尺寸参数变体。
-6. `blob:` 和 `data:` 图片无法由普通 Background fetch 直接复用。
+6. `blob:` 和 `data:` 图片需要在独立 View 的导出链路中单独处理，不能假设普通远程 URL fetch。
 
 ### 3.4 去重
 
 1. 没有 URL 规范化。
 2. 同一图片可能通过 `src`、`srcset`、`data-original` 和 `<a href>` 多次出现。
 3. 相同原图可能有不同带签名或尺寸参数的 CDN URL。
-4. 只用 URL 去重无法保证 ZIP 内容不重复；最终需要对已下载字节计算 SHA-256。
+4. 第一阶段必须在选择器展示前完成规范 URL 去重；不同规范 URL 即使下载后内容相同，也不能静默删除 ZIP 条目，否则会破坏“勾选数 = ZIP 图片数”。
 
 ### 3.5 下载和 ZIP
 
-1. Manifest 没有 `downloads` 权限。
-2. 没有 ZIP 依赖。
-3. 没有按图片 CDN 域名申请权限的流程。
-4. Popup 生命周期不适合下载大量原图并压缩。
-5. 没有失败重试、并发限制、取消或部分失败结果。
-6. 没有保证“勾选数 = ZIP 文件数”的门槛。
+1. 没有 ZIP 依赖。
+2. 没有按图片 CDN 域名申请权限的流程。
+3. Popup 生命周期不适合下载大量原图并压缩。
+4. 没有失败重试、并发限制和取消机制。
+5. 没有保证“勾选数 = 下载成功数 = ZIP 文件数”的原子门槛。
 
 ### 3.6 测试与可观测性
 
 1. 没有贴吧页面 DOM fixture。
 2. 没有原图/缩略图对照 fixture。
 3. 没有 ZIP 清单验证。
-4. 没有日志字段记录候选 URL、解析证据、过滤原因和最终文件哈希。
+4. 没有日志字段记录候选 URL、解析证据和过滤原因。
 
 ## 4. 建议修改方案
 
@@ -368,13 +372,13 @@ Popup “导出图片”
 → 请求所选原图来源域权限
 → 限制并发下载原图
 → 校验 MIME/状态/字节
-→ deduplicate.ts 进行 SHA-256 内容级去重
 → filename.ts 生成最终文件名
-→ 生成 manifest.json
 → fflate 生成 ZIP Blob
-→ chrome.downloads.download()
-→ 校验 ZIP 图片数与最终勾选数一致
+→ View 使用 Blob URL 和 <a download> 触发保存
+→ 校验勾选数、下载成功数和 ZIP 图片数三者一致
 ```
+
+固定职责边界：Popup 只打开 View；Content Script 只扫描 DOM 并返回元数据；Image Export View 负责权限、下载、校验、ZIP 和保存；Background 不参与图片导出。
 
 ### 4.2 扫描策略
 
@@ -457,7 +461,7 @@ Popup “导出图片”
 - 必要时解码尺寸；
 - 若原图候选下载失败，可回退到下一个候选，但结果必须标记为 fallback。
 
-### 4.5 两阶段去重
+### 4.5 候选级 URL 去重
 
 候选级去重：
 
@@ -467,12 +471,7 @@ Popup “导出图片”
 - 合并同一 DOM 图片产生的多个候选；
 - 原图 URL 相同只展示一次。
 
-内容级去重：
-
-- 下载后计算 SHA-256；
-- 相同哈希只进入 ZIP 一次；
-- 如果内容级去重导致数量减少，选择器中的“勾选数量”必须基于唯一候选，而不是原始 DOM 节点数量；
-- 导出前执行完整性门槛，确保成功 ZIP 条目数等于最终有效选择数。
+第一阶段不做内容级 SHA-256 删除。不同规范 URL 即使响应字节相同，也按用户在选择器中看到的两个候选分别导出。未来如要内容合并，必须在 UI 中明确提示并由用户确认。
 
 ### 4.6 文件名和 ZIP
 
@@ -492,16 +491,11 @@ Popup “导出图片”
 - 同名追加短哈希；
 - 不把含鉴权参数的完整 URL写入文件名。
 
-ZIP 建议包含：
+ZIP 只包含：
 
 ```text
 images/*.jpg|png|webp|gif|avif
-manifest.json
 ```
-
-`manifest.json` 记录页面标题、页面 URL、导出时间、原图 URL、来源路径、原图证据、字节数、哈希和失败信息。
-
-验收计数只统计 `images/` 下的成功图片，不统计 `manifest.json`。
 
 ### 4.7 View 与 Popup 排版
 
@@ -546,8 +540,8 @@ type ImageExportResult = {
 
 规则：
 
-- `zippedImageCount === uniqueSelectedCount` 才显示完整成功；
-- 部分失败不能显示“导出完成”，必须让用户重试失败项或确认导出其余图片；
+- `uniqueSelectedCount === downloadedCount === zippedImageCount` 才显示完整成功；
+- 任一图片失败就不生成 ZIP，显示失败项，让用户重试或取消勾选后重新导出；第一阶段不做部分成功 ZIP；
 - ZIP 生成后可在测试中读取中央目录，验证实际条目数量；
 - 日志不能记录 Cookie、Authorization 或完整敏感签名参数。
 
@@ -591,12 +585,12 @@ tests/fixtures/tieba-images.html
 | `src/popup/Popup.tsx` | 增加图片导出入口，重组翻译/导出布局 |
 | `src/popup/popup.css` | 统一导出卡片和功能分组样式 |
 | `src/content.ts` | 增加扫描消息路由和并发保护 |
-| `src/background.ts` | 如下载由 Service Worker 编排，增加消息与下载服务；若独立 View 直接处理则可少改 |
+| `src/background.ts` | 不修改；Background 不参与图片导出 |
 | `vite.config.ts` | 增加 `image-export` 构建入口 |
-| `public/manifest.json` | 增加 `downloads` 权限，继续使用可选 host permissions |
+| `public/manifest.json` | 继续使用可选 host permissions；第一阶段不增加 `downloads` 权限 |
 | `package.json` | 增加 ZIP 依赖和图片测试脚本 |
 | `package-lock.json` | 锁定 ZIP 依赖 |
-| `src/pdf/tieba/content.ts` | 最终可改为复用通用原图解析器，避免两套逻辑漂移；第一步必须先有回归测试 |
+| `src/pdf/index.ts` | 图片实施时仅在回归测试保护下评估抽取通用长页面滚动骨架；不提前重构 PDF 捕获逻辑 |
 
 ### 5.3 第一阶段不修改
 
@@ -606,6 +600,7 @@ tests/fixtures/tieba-images.html
 - 云盘 OAuth；
 - 翻译 API；
 - 翻译数据库模型。
+- PDF 原图解析器。
 
 ## 6. 仍然无法确认的问题
 
@@ -616,26 +611,24 @@ tests/fixtures/tieba-images.html
 3. 是否需要自动滚动到帖子末尾后再展示选择器？如果不自动滚动，无法保证虚拟列表中的全部图片被发现。
 4. 是否包含 CSS `background-image`、SVG、视频 poster、Canvas 和 Blob 图片？本文第一阶段建议只处理 `<img>` 及其原图链接，Blob 作为特殊失败/回退项。
 5. 贴吧当前真实 DOM 中原图字段和 CDN URL 规则尚未用真实页面样本验证；必须在目标帖子上输出候选证据。
-6. 某些 CDN 原图可能要求 Cookie、Referer 或短期签名 URL；需要确定由独立 View fetch、Background fetch，还是 `chrome.downloads` 直接下载更稳定。
+6. 某些 CDN 原图可能要求 Cookie、Referer 或短期签名 URL；第一阶段固定由独立 View fetch，需要用真实页面验证权限与凭据行为。
 7. ZIP 的单批图片数、单图大小和总大小上限尚未定义；需要防止浏览器内存被超大页面耗尽。
-8. 内容哈希去重后，如果两个用户勾选项实际上是同一原图，UI 是预先合并为一个候选，还是导出时提示合并？本文建议选择器阶段就合并。
-9. 独立图片选择器采用新标签页还是独立 Chrome 窗口尚未最终确认；本文推荐独立扩展窗口，避免工具栏 Popup 失焦销毁。
-10. ZIP 文件命名规则尚未确认；建议默认使用“站点-页面标题-日期.zip”。
-11. 是否需要保留图片 EXIF、动画和 ICC 信息？如果直接打包原始响应字节可以保留；任何 Canvas 转码都会破坏该保证，因此第一阶段禁止转码。
-12. 原图下载失败时，是阻止整个 ZIP，还是允许用户确认导出成功项？本文建议先提示失败列表，由用户选择重试或确认部分导出。
+8. 独立图片选择器采用新标签页还是独立 Chrome 窗口尚未最终确认；本文推荐独立扩展窗口，避免工具栏 Popup 失焦销毁。
+9. ZIP 文件命名规则尚未确认；建议默认使用“站点-页面标题-日期.zip”。
+10. 是否需要保留图片 EXIF、动画和 ICC 信息？如果直接打包原始响应字节可以保留；任何 Canvas 转码都会破坏该保证，因此第一阶段禁止转码。
 
 ## 7. 推荐实施顺序
 
 1. 先为 resolver、deduplicate、filename 建立纯函数测试和贴吧 fixture；
 2. 实现 `types.ts` 和 `original-image-resolver.ts`；
-3. 实现候选级与内容级去重；
+3. 实现 DOM 候选合并和规范 URL 去重；
 4. 实现贴吧/通用扫描器和增量长页面扫描；
 5. 接入 Content Script 消息；
 6. 新建独立 Image Export View；
 7. 接入权限申请、原图下载和 ZIP；
 8. 重组 Popup 导出区域；
 9. 在真实贴吧页面验证发现列表和候选证据；
-10. 解包 ZIP，逐项校验数量、哈希、像素和原图 URL。
+10. 解包 ZIP，逐项校验数量、像素和原图 URL。
 
 ## 8. 完成定义
 
@@ -645,8 +638,7 @@ tests/fixtures/tieba-images.html
 - 头像、表情、图标和编辑器图片默认不进入列表；
 - 每个候选都有原图 URL 和解析证据；
 - UI 中没有相同原图的重复缩略项；
-- ZIP 中每张图片的内容哈希对应其解析后的原图响应；
-- ZIP 图片条目数与最终唯一勾选数一致；
+- 最终唯一勾选数、下载成功数和 ZIP 图片条目数一致；
 - 失败图片有明确原因且不会被静默忽略；
 - 保留全局超时、取消和内存上限；
 - 未引入 macOS 相册、GitHub 或其他云端调用。

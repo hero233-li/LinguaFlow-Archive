@@ -1,6 +1,7 @@
 import type { PdfCaptureSession, PdfOwnershipType, PdfScrollPosition } from './types'
 import { waitForDelay } from '../content/dom'
 import { getCapturedFloorNumbers, getLastCapturedFloor } from './tieba'
+import { findLongPageScrollContainers } from '../content/long-page'
 
 let pdfCleanupTimer: number | null = null
 let pdfKnownScrollContainers: HTMLElement[] = []
@@ -794,17 +795,7 @@ function prunePagePdfClone(clone: HTMLElement) {
 }
 
 export function findPdfScrollContainers() {
-    const result: HTMLElement[] = []
-    const elements = Array.from(document.body?.querySelectorAll<HTMLElement>('*') ?? []).slice(0, 5_000)
-    for (const element of elements) {
-        if (element.scrollHeight <= element.clientHeight + 80) continue
-        const overflowY = getComputedStyle(element).overflowY
-        if (overflowY !== 'auto' && overflowY !== 'scroll') continue
-        result.push(element)
-    }
-    return result
-        .sort((left, right) => right.scrollHeight - left.scrollHeight)
-        .slice(0, 12)
+    return findLongPageScrollContainers(document, 12)
 }
 
 export function capturePdfScrollPositions(): PdfScrollPosition[] {

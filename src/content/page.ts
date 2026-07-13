@@ -10,6 +10,7 @@ import type {
     UsageBreakdown,
 } from './types'
 import { waitForNextPaint } from './dom'
+import { getRedditCommentContext, isGamingRedditContext } from './social/reddit'
 
 export const originalTexts = new Map<Text, string>()
 export const translatedTexts = new Map<Text, string>()
@@ -279,14 +280,19 @@ export async function translatePage(
             })
         }
         const foregroundStage = translationStrategy === 'hybrid' ? 'draft' : 'final'
-        const foregroundPromise = Promise.all([
-            runConcurrentPageBatches(draftForegroundBatches, 2, (batch) =>
-                processBatch(batch, foregroundStage, true),
-            ),
-            runConcurrentPageBatches(qualityForegroundBatches, 2, (batch) =>
-                processBatch(batch, 'final', true),
-            ),
-        ])
+        const foregroundPromise = runConcurrentPageBatchGroups(
+            [
+                {
+                    batches: qualityForegroundBatches,
+                    processBatch: (batch) => processBatch(batch, 'final', true),
+                },
+                {
+                    batches: draftForegroundBatches,
+                    processBatch: (batch) => processBatch(batch, foregroundStage, true),
+                },
+            ],
+            Math.min(3, configuredWorkers),
+        )
         const backgroundFilterPromise = filterTargetLanguageBlocks(
             backgroundCandidates,
             sourceLanguage,
@@ -341,14 +347,19 @@ export async function translatePage(
         await refinementPromise
         if (location.href === translationUrl) {
             const backgroundStage = translationStrategy === 'hybrid' ? 'draft' : 'final'
-            await Promise.all([
-                runConcurrentPageBatches(qualityBackgroundBatches, 2, (batch) =>
-                    processBatch(batch, 'final', true),
-                ),
-                runConcurrentPageBatches(backgroundBatches, configuredWorkers, (batch) =>
-                    processBatch(batch, backgroundStage, true),
-                ),
-            ])
+            await runConcurrentPageBatchGroups(
+                [
+                    {
+                        batches: qualityBackgroundBatches,
+                        processBatch: (batch) => processBatch(batch, 'final', true),
+                    },
+                    {
+                        batches: backgroundBatches,
+                        processBatch: (batch) => processBatch(batch, backgroundStage, true),
+                    },
+                ],
+                Math.min(3, configuredWorkers),
+            )
         }
     } catch (error) {
         await saveLastTranslationUsage(usage, providers)
@@ -705,8 +716,7 @@ function buildPageBlockContext(
     next?: PageBlock,
 ) {
     const anchor = block.bindings[0]?.node.parentElement ?? block.root
-    const socialCommentRoot = findSocialCommentRoot(anchor)
-    const parentCommentRoot = findParentSocialCommentRoot(socialCommentRoot)
+    const redditComment = getRedditCommentContext(anchor)
     const article = anchor.closest<HTMLElement>('article')
     const heading = anchor.closest<HTMLElement>('h1, h2, h3, h4, h5, h6, [role="heading"]')
     const links = article ? Array.from(article.querySelectorAll<HTMLAnchorElement>('a[href]')) : []
@@ -741,20 +751,20 @@ function buildPageBlockContext(
         heading || linkedToPost || matchesPageTopic || urlTopicMatchesText(urlTopic, block.sourceText),
     )
     const community = articleCommunity ||
-        (socialCommentRoot || matchesPageTopic || isPostFlair ? pageCommunity : '')
+        (redditComment || matchesPageTopic || isPostFlair ? pageCommunity : '')
     const isPostTitle = Boolean(
         community && titleEvidence && (article || heading || matchesPageTopic),
     )
     const isArticleTitle = Boolean(!community && article && titleEvidence)
     const isAnyTitle = isPostTitle || isArticleTitle || Boolean(heading)
     const articleLabel = article?.getAttribute('aria-label')?.trim()
-    const socialPostTitle = socialCommentRoot ? findRedditPostTitle() : ''
+    const socialPostTitle = redditComment?.postTitle ?? ''
     const sectionHeading = block.root
         .closest('article, section, main')
         ?.querySelector<HTMLElement>('h1, h2, h3, [role="heading"]')
         ?.textContent?.trim()
     const details = [
-        socialCommentRoot
+        redditComment
             ? 'type:social-comment'
             : isUserIdentifier
                 ? 'type:user-identifier'
@@ -781,16 +791,16 @@ function buildPageBlockContext(
         sectionHeading && !sameCompactText(sectionHeading, block.sourceText)
             ? `section:${sectionHeading.slice(0, 70)}`
             : '',
-        socialCommentRoot ? 'platform:reddit' : '',
-        socialCommentRoot && isGamingCommunityContext(pageCommunity, pageTopic)
+        redditComment ? 'platform:reddit' : '',
+        redditComment && isGamingRedditContext(redditComment.community || pageCommunity, pageTopic)
             ? 'domain:game'
             : '',
-        socialCommentRoot ? `depth:${getSocialCommentDepth(socialCommentRoot)}` : '',
-        parentCommentRoot
-            ? `parent:${extractSocialCommentText(parentCommentRoot).slice(0, 220)}`
+        redditComment ? `depth:${redditComment.depth}` : '',
+        redditComment?.parentText
+            ? `parent:${redditComment.parentText.slice(0, 220)}`
             : '',
     ].filter(Boolean)
-    const contextLimit = socialCommentRoot ? 760 : 360
+    const contextLimit = redditComment ? 760 : 360
     const remaining = Math.max(0, contextLimit - details.join(';').length)
     if (!isAnyTitle && remaining > 40) {
         const previousText = previous?.sourceText.trim().slice(-70)
@@ -801,59 +811,9 @@ function buildPageBlockContext(
     return details.join(';').slice(0, contextLimit)
 }
 
-const socialCommentSelector = [
-    'shreddit-comment',
-    '[data-comment-id]',
-    'article[aria-label*="comment" i]',
-].join(',')
-
-function findSocialCommentRoot(element: HTMLElement) {
-    if (!/(?:^|\.)reddit\.com$/i.test(location.hostname)) return null
-    return element.closest<HTMLElement>(socialCommentSelector) ??
-        element.closest<HTMLElement>('[data-testid="comment"]')
-}
-
-function findParentSocialCommentRoot(commentRoot: HTMLElement | null) {
-    return commentRoot?.parentElement?.closest<HTMLElement>(socialCommentSelector) ?? null
-}
-
-function getSocialCommentDepth(commentRoot: HTMLElement) {
-    let depth = 0
-    let current = findParentSocialCommentRoot(commentRoot)
-    while (current && depth < 12) {
-        depth += 1
-        current = findParentSocialCommentRoot(current)
-    }
-    return depth
-}
-
-function extractSocialCommentText(commentRoot: HTMLElement) {
-    const clone = commentRoot.cloneNode(true) as HTMLElement
-    const body = clone.querySelector<HTMLElement>('[slot="comment"], [data-testid="comment"]') ?? clone
-    body.querySelectorAll(socialCommentSelector).forEach((nested) => nested.remove())
-    body.querySelectorAll('button, [role="button"], time, faceplate-number').forEach((node) => node.remove())
-    return (body.textContent ?? '').replace(/\s+/g, ' ').trim()
-}
-
-function findRedditPostTitle() {
-    const title = document.querySelector<HTMLElement>(
-        'shreddit-post h1[slot="title"], h1[slot="title"], [data-testid="post-title"], h1[aria-label^="Post Title:"]',
-    )
-    return title?.getAttribute('aria-label')?.replace(/^Post Title:\s*/i, '').trim() ||
-        title?.textContent?.replace(/\s+/g, ' ').trim() ||
-        document.querySelector<HTMLMetaElement>('meta[property="og:title"]')?.content?.trim() ||
-        ''
-}
-
-function isGamingCommunityContext(community: string, pageTopic: string) {
-    return /(?:genshin|honkai|starrail|zenless|gaming|mains?|impact)/i.test(
-        `${community} ${pageTopic}`,
-    )
-}
-
 function isSocialCommentBlock(block: PageBlock) {
     const anchor = block.bindings[0]?.node.parentElement ?? block.root
-    return Boolean(findSocialCommentRoot(anchor))
+    return Boolean(getRedditCommentContext(anchor))
 }
 
 function extractUserIdentifier(href: string) {
@@ -1221,6 +1181,29 @@ async function runConcurrentPageBatches(
                 const index = cursor
                 cursor += 1
                 await processBatch(batches[index])
+            }
+        }),
+    )
+}
+
+async function runConcurrentPageBatchGroups(
+    groups: Array<{
+        batches: PageBlock[][]
+        processBatch: (batch: PageBlock[]) => Promise<void>
+    }>,
+    configuredWorkers: number,
+) {
+    const tasks = groups.flatMap(({batches, processBatch}) =>
+        batches.map((batch) => () => processBatch(batch)),
+    )
+    let cursor = 0
+    const workerCount = Math.min(configuredWorkers, tasks.length)
+    await Promise.all(
+        Array.from({length: workerCount}, async () => {
+            while (cursor < tasks.length) {
+                const index = cursor
+                cursor += 1
+                await tasks[index]()
             }
         }),
     )

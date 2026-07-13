@@ -111,20 +111,20 @@ select:focus { border-color: #5268e8; box-shadow: 0 0 0 3px #5268e817; }
 .secondary-button { border: 1px solid #e0e3eb; color: #576075; background: white; }
 .secondary-button:hover:not(:disabled) { border-color: #c8cde0; background: #fafbff; }
 
-.pdf-export-card {
-  display: grid;
-  grid-template-columns: 1fr auto;
-  align-items: center;
-  gap: 12px;
+.export-tools {
   margin-top: 9px;
-  padding: 11px 12px;
+  overflow: hidden;
   border: 1px solid #dfe7f7;
   border-radius: 13px;
   background: linear-gradient(120deg, #fff, #f4f7ff);
 }
-.pdf-export-card strong { display: block; color: #30415f; font-size: 12px; }
-.pdf-export-card span { display: block; margin-top: 3px; color: #8490a5; font-size: 9px; }
-.pdf-export-button {
+.export-tools-label { display: block; padding: 8px 12px 5px; color: #77839a; font-size: 9px; font-weight: 800; letter-spacing: .08em; text-transform: uppercase; }
+.export-tool-row { display: flex; align-items: center; justify-content: space-between; gap: 12px; padding: 9px 12px 11px; }
+.export-tool-row + .export-tool-row { border-top: 1px solid #e7ecf7; }
+.export-tool-row strong { display: block; color: #30415f; font-size: 12px; }
+.export-tool-row span { display: block; margin-top: 3px; color: #8490a5; font-size: 9px; }
+.image-export-row { background: #f8f6ff80; }
+.export-tool-button {
   height: 34px;
   padding: 0 12px;
   border: 1px solid #cbd8f4;
@@ -134,7 +134,7 @@ select:focus { border-color: #5268e8; box-shadow: 0 0 0 3px #5268e817; }
   font-size: 10px;
   font-weight: 700;
 }
-.pdf-export-button:hover:not(:disabled) { border-color: #9fb2e7; background: #f8faff; }
+.export-tool-button:hover:not(:disabled) { border-color: #9fb2e7; background: #f8faff; }
 
 .usage-card { margin-top: 10px; padding: 10px 12px; border: 1px solid #e4e7ef; border-radius: 12px; background: white; }
 .balance-panel { margin: -2px -3px 9px; padding: 8px 9px; border-radius: 9px; background: linear-gradient(120deg, #eef1ff, #f5f2ff); }

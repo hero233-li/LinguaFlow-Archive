@@ -1,4 +1,5 @@
 import { preparePagePdfExport } from './pdf/index'
+import { scanPageImages } from './image-export/scanner'
 import {
     autoTranslateIfEnabled,
     changePageDisplayMode,
@@ -25,6 +26,8 @@ declare global {
 }
 
 let pdfExporting = false
+let imageScanning = false
+let imageScanController: AbortController | null = null
 
 if (!window.__deepSeekTranslatorLoaded) {
     window.__deepSeekTranslatorLoaded = true
@@ -130,6 +133,45 @@ function installMessageHandler() {
                 pdfExporting = false
             })
             return true
+        }
+
+        if (message.type === 'SCAN_PAGE_IMAGES') {
+            if (imageScanning) {
+                sendResponse({ok: false, error: '页面图片正在扫描中'})
+                return false
+            }
+            imageScanning = true
+            imageScanController = new AbortController()
+            const timeoutMs = Math.min(30_000, Math.max(5_000, Number(message.options?.timeoutMs) || 30_000))
+            const startedAt = Date.now()
+            console.info('[Image Export] content scan request', {timeoutMs, pageUrl: location.href})
+            void scanPageImages({
+                signal: imageScanController.signal,
+                deadline: startedAt + timeoutMs,
+                onProgress: (progress) => {
+                    void chrome.runtime.sendMessage({type: 'IMAGE_EXPORT_SCAN_PROGRESS', ...progress})
+                },
+            }).then(
+                (result) => sendResponse({ok: true, ...result}),
+                (error: unknown) => {
+                    console.error('[Image Export] content scan failed', error)
+                    sendResponse({
+                        ok: false,
+                        error: error instanceof Error ? error.message : '页面图片扫描失败',
+                    })
+                },
+            ).finally(() => {
+                imageScanning = false
+                imageScanController = null
+            })
+            return true
+        }
+
+        if (message.type === 'CANCEL_IMAGE_SCAN') {
+            console.info('[Image Export] content scan cancellation requested')
+            imageScanController?.abort()
+            sendResponse({ok: true, cancelled: Boolean(imageScanController)})
+            return false
         }
 
         return false

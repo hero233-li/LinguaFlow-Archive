@@ -3,7 +3,7 @@
   "name": "译流归档 LinguaFlow Archive",
   "description": "使用 Microsoft Translator 与 DeepSeek 翻译网页、视频字幕，并将长页面整理归档为 PDF。",
   "version": "2.17.0",
-  "permissions": ["activeTab", "scripting", "storage"],
+  "permissions": ["activeTab", "scripting", "storage", "downloads", "nativeMessaging"],
   "host_permissions": [
     "https://api.deepseek.com/*",
     "https://api.cognitive.microsofttranslator.com/*"

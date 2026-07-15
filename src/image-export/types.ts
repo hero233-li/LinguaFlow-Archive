@@ -5,6 +5,7 @@ export type ImageUrlCandidate = {
     source: string
     score: number
     evidence: string[]
+    quality: 'original' | 'preview'
 }
 
 export type ImageElementSnapshot = {
@@ -19,6 +20,8 @@ export type ImageElementSnapshot = {
     renderedHeight: number
     naturalWidth: number
     naturalHeight: number
+    declaredWidth: number
+    declaredHeight: number
     sourcePath: string
     sourceKind: ImageSourceKind
     floorNumber?: number
@@ -28,13 +31,15 @@ export type PageImageCandidate = {
     id: string
     previewUrl: string
     originalUrl: string
-    fallbackUrls: string[]
+    fallbackCandidates: ImageUrlCandidate[]
     sourceUrl: string
     alt: string
     renderedWidth: number
     renderedHeight: number
     naturalWidth: number
     naturalHeight: number
+    originalWidth?: number
+    originalHeight?: number
     sourcePath: string
     sourceKind: ImageSourceKind
     floorNumber?: number
@@ -49,6 +54,7 @@ export type ImageScanProgress = {
     filteredCount: number
     scrollTop: number
     scrollHeight: number
+    scanSessionId?: string
 }
 
 export type ImageScanResult = {
@@ -81,6 +87,7 @@ export type DownloadedImage = {
     bytes: Uint8Array
     mimeType: string
     fileName: string
+    resolvedCandidate: ImageUrlCandidate
 }
 
 export type ImageExportProgress = {
@@ -97,6 +104,11 @@ export type ImageExportResult = {
     zippedImageCount: number
     duplicateCount: number
     failed: ImageDownloadFailure[]
+    resolvedImages: Array<{
+        id: string
+        resolvedUrl: string
+        source: string
+    }>
     zipBlob: Blob
     zipFileName: string
 }

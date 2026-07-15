@@ -21,10 +21,7 @@ export function deduplicateScannedImageCandidates(candidates: PageImageCandidate
         const preferred = choosePreferredCandidate(previous, candidate)
         byUrl.set(key, {
             ...preferred,
-            fallbackUrls: Array.from(new Set([
-                ...previous.fallbackUrls,
-                ...candidate.fallbackUrls,
-            ])).filter((url) => url !== preferred.originalUrl),
+            fallbackCandidates: mergeFallbackCandidates(previous, candidate, preferred.originalUrl),
             resolutionEvidence: Array.from(new Set([
                 ...previous.resolutionEvidence,
                 ...candidate.resolutionEvidence,
@@ -32,6 +29,15 @@ export function deduplicateScannedImageCandidates(candidates: PageImageCandidate
         })
     })
     return {candidates: Array.from(byUrl.values()), duplicateCount}
+}
+
+function mergeFallbackCandidates(left: PageImageCandidate, right: PageImageCandidate, originalUrl: string) {
+    const unique = new Map(
+        [...left.fallbackCandidates, ...right.fallbackCandidates]
+            .filter((item) => item.quality === 'original' && item.url !== originalUrl)
+            .map((item) => [item.url, item]),
+    )
+    return Array.from(unique.values())
 }
 
 function normalizeScannedImageUrl(value: string) {

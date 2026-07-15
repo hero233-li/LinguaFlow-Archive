@@ -28,6 +28,7 @@ declare global {
 let pdfExporting = false
 let imageScanning = false
 let imageScanController: AbortController | null = null
+let activeImageScanSessionId: string | null = null
 
 if (!window.__deepSeekTranslatorLoaded) {
     window.__deepSeekTranslatorLoaded = true
@@ -141,15 +142,22 @@ function installMessageHandler() {
                 return false
             }
             imageScanning = true
-            imageScanController = new AbortController()
+            const scanController = new AbortController()
+            imageScanController = scanController
+            const scanSessionId = String(message.scanSessionId || `legacy-${Date.now()}`)
+            activeImageScanSessionId = scanSessionId
             const timeoutMs = Math.min(30_000, Math.max(5_000, Number(message.options?.timeoutMs) || 30_000))
             const startedAt = Date.now()
-            console.info('[Image Export] content scan request', {timeoutMs, pageUrl: location.href})
+            console.info('[Image Export] content scan request', {timeoutMs, pageUrl: location.href, scanSessionId})
             void scanPageImages({
-                signal: imageScanController.signal,
+                signal: scanController.signal,
                 deadline: startedAt + timeoutMs,
                 onProgress: (progress) => {
-                    void chrome.runtime.sendMessage({type: 'IMAGE_EXPORT_SCAN_PROGRESS', ...progress})
+                    void chrome.runtime.sendMessage({
+                        type: 'IMAGE_EXPORT_SCAN_PROGRESS',
+                        scanSessionId,
+                        ...progress,
+                    }).catch(() => undefined)
                 },
             }).then(
                 (result) => sendResponse({ok: true, ...result}),
@@ -161,16 +169,25 @@ function installMessageHandler() {
                     })
                 },
             ).finally(() => {
-                imageScanning = false
-                imageScanController = null
+                if (imageScanController === scanController) {
+                    imageScanning = false
+                    imageScanController = null
+                    activeImageScanSessionId = null
+                }
             })
             return true
         }
 
         if (message.type === 'CANCEL_IMAGE_SCAN') {
-            console.info('[Image Export] content scan cancellation requested')
-            imageScanController?.abort()
-            sendResponse({ok: true, cancelled: Boolean(imageScanController)})
+            const requestedSessionId = typeof message.scanSessionId === 'string' ? message.scanSessionId : null
+            const matchesActiveSession = !requestedSessionId || requestedSessionId === activeImageScanSessionId
+            console.info('[Image Export] content scan cancellation requested', {
+                requestedSessionId,
+                activeImageScanSessionId,
+                matchesActiveSession,
+            })
+            if (matchesActiveSession) imageScanController?.abort()
+            sendResponse({ok: true, cancelled: Boolean(imageScanController && matchesActiveSession)})
             return false
         }
 

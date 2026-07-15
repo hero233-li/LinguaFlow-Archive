@@ -43,6 +43,8 @@
 - 自动检测文本语言；与目标语言一致的内容不会调用 API，也不会在双语模式中重复显示
 - 渐进式翻译：首屏优先、小批次返回即显示，不等待整页完成
 - 支持将当前长页面导出为 PDF：同时识别窗口滚动和页面内部滚动容器，自动触发懒加载、尝试展开更多评论，并沿用当前原文/译文/双语显示状态
+- 支持扫描贴吧、Reddit 等页面的正文原图，按勾选结果导出 ZIP，或通过 macOS Helper 直接导入“照片”
+- Mac 相册导入会同时写入 `LinguaFlow Archive` 与网站专属相簿，并使用 SHA-256 去重，保留导入历史和失败重试入口
 - PDF 使用隔离的阅读型打印副本，自动清除虚拟列表占位、绝对定位和位移，并隐藏导航、侧栏、广告、输入控件；文字仍可搜索与复制
 - 显示本次 API 响应的 token、人民币估算费用、输入缓存命中、输入缓存未命中和输出
 - 费用统一显示为人民币，可在设置页调整美元兑人民币汇率
@@ -73,6 +75,14 @@ npm run build
 ```
 
 构建产物位于 `dist` 文件夹。
+
+普通用户可以直接从 [GitHub Releases](https://github.com/hero233-li/LinguaFlow-Archive/releases) 下载预构建的 Mac Helper，不需要安装 Xcode。只有修改 Helper 源码时才需要安装完整 Xcode并运行：
+
+```bash
+./mac-helper/scripts/build-and-install.sh <Chrome 扩展 ID>
+```
+
+扩展 ID 可在 `chrome://extensions/` 的扩展卡片中查看。Helper、PhotoKit 权限、相簿规则及卸载方式见 [mac-helper/README.md](mac-helper/README.md)。
 
 ## 安装到 Chrome
 

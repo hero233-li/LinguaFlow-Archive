@@ -4,6 +4,7 @@ import {
   shouldUseDeepSeekForQuality,
   translationNeedsQualityUpgrade,
 } from './translation-quality'
+import {ensureContentScript} from './extension/ensure-content-script'
 
 type TranslationItem = { id: number; text: string; context?: string }
 type TranslationProvider = 'deepseek' | 'microsoft'
@@ -415,14 +416,6 @@ async function translateFromShortcut() {
     displayMode: settings.displayMode,
     forceRefresh: false,
   })
-}
-
-async function ensureContentScript(tabId: number) {
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: 'PING' })
-  } catch {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['assets/content.js'] })
-  }
 }
 
 async function translateBatch(request: TranslateRequest) {

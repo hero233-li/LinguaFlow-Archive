@@ -1,0 +1,37 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>安装 Mac Helper · 译流归档</title>
+  </head>
+  <body>
+    <main class="helper-guide">
+      <span class="eyebrow">LinguaFlow Archive</span>
+      <h1>安装 Mac 相册 Helper</h1>
+      <p>下载已经编译好的 Helper 即可，不需要安装 Xcode。Helper 只在本机读取扩展暂存的原图，并使用 PhotoKit 写入“照片”。</p>
+      <section>
+        <strong>1. 下载预构建 Helper</strong>
+        <p>在 GitHub Releases 中下载 <code class="inline-code">LinguaFlowArchiveHelper-macos.zip</code>，解压后打开应用。</p>
+        <button id="download-helper" type="button">打开 Helper 下载页</button>
+      </section>
+      <section>
+        <strong>2. 在 Helper 中完成安装</strong>
+        <p>点击“安装 Helper”，粘贴下面的扩展 ID。应用会自动复制到用户的 Applications 文件夹并注册 Native Messaging。</p>
+        <code id="extension-id"></code>
+        <button id="copy-extension-id" type="button">复制扩展 ID</button>
+      </section>
+      <section>
+        <strong>3. 首次导入时授权“照片”</strong>
+        <p>回到图片导出页点击“检查”。首次导入时 macOS 会请求照片权限，请选择允许完全访问。</p>
+      </section>
+      <details>
+        <summary>开发者：从源码构建</summary>
+        <p>只有修改 Helper 源码时才需要 Xcode：</p>
+        <code id="install-command"></code>
+        <button id="copy-command" type="button">复制源码构建命令</button>
+      </details>
+    </main>
+    <script type="module" src="/src/helper-install/main.ts"></script>
+  </body>
+</html>

@@ -38,6 +38,7 @@ export default defineConfig({
         popup: resolve(rootDirectory, 'popup.html'),
         options: resolve(rootDirectory, 'options.html'),
         imageExport: resolve(rootDirectory, 'image-export.html'),
+        helperInstall: resolve(rootDirectory, 'helper-install.html'),
         background: resolve(rootDirectory, 'src/background.ts'),
         content: resolve(rootDirectory, 'src/content.ts'),
       },

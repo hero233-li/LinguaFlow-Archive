@@ -42,6 +42,8 @@ const tiebaContentAreaSelector = [
 ].join(',')
 
 const tiebaExcludedImageSelector = [
+    '[hidden]',
+    '[aria-hidden="true"]',
     '[class*="avatar" i]',
     '[class*="portrait" i]',
     '[class*="author" i]',

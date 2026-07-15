@@ -7,7 +7,11 @@ export function findLongPageScrollContainers(root: ParentNode = document, limit 
         if (overflowY !== 'auto' && overflowY !== 'scroll') continue
         result.push(element)
     }
-    return result
+    return sortLongPageScrollContainers(result, limit)
+}
+
+export function sortLongPageScrollContainers(candidates: HTMLElement[], limit = 12) {
+    return [...candidates]
         .sort(
             (left, right) =>
                 right.scrollHeight - right.clientHeight -

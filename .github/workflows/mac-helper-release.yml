@@ -1,0 +1,59 @@
+name: Build Mac Helper
+
+on:
+  workflow_dispatch:
+  push:
+    tags:
+      - 'helper-v*'
+  pull_request:
+    paths:
+      - 'mac-helper/**'
+      - '.github/workflows/mac-helper-release.yml'
+
+permissions:
+  contents: write
+
+jobs:
+  build-helper:
+    runs-on: macos-15
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Verify Xcode
+        run: xcodebuild -version
+
+      - name: Validate project files
+        run: |
+          plutil -lint mac-helper/LinguaFlowArchiveHelper/Info.plist
+          plutil -lint mac-helper/LinguaFlowArchiveHelper.xcodeproj/project.pbxproj
+          xmllint --noout mac-helper/LinguaFlowArchiveHelper.xcodeproj/xcshareddata/xcschemes/LinguaFlowArchiveHelper.xcscheme
+          zsh -n mac-helper/scripts/*.sh
+
+      - name: Build and package Helper
+        env:
+          HELPER_VERSION: ${{ startsWith(github.ref, 'refs/tags/helper-v') && github.ref_name || '' }}
+          HELPER_BUILD_NUMBER: ${{ github.run_number }}
+        run: ./mac-helper/scripts/package-release.sh
+
+      - name: Upload workflow artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LinguaFlowArchiveHelper-macos
+          path: |
+            mac-helper/build/release/LinguaFlowArchiveHelper-macos.zip
+            mac-helper/build/release/LinguaFlowArchiveHelper-macos.zip.sha256
+          if-no-files-found: error
+
+      - name: Publish GitHub Release assets
+        if: startsWith(github.ref, 'refs/tags/helper-v')
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          if gh release view "$GITHUB_REF_NAME" >/dev/null 2>&1; then
+            gh release upload "$GITHUB_REF_NAME" mac-helper/build/release/* --clobber
+          else
+            gh release create "$GITHUB_REF_NAME" mac-helper/build/release/* \
+              --title "LinguaFlow Archive Helper ${GITHUB_REF_NAME#helper-v}" \
+              --notes "预构建的 macOS 相册 Helper。下载 ZIP、解压并打开应用，不需要安装 Xcode。首次打开如遇 Gatekeeper 提示，请在 Finder 中右键应用并选择“打开”。"
+          fi

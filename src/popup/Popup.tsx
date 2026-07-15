@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useState } from 'react'
+import {ensureContentScript} from '../extension/ensure-content-script'
 import {
   DEFAULT_SETTINGS,
   getSettings,
@@ -446,7 +447,6 @@ function Popup() {
     setMessage('正在打开图片选择器…')
     try {
       const tabId = await getActiveTabId()
-      await ensureContentScript(tabId)
       const url = chrome.runtime.getURL(`image-export.html?tabId=${tabId}`)
       console.info('[Image Export] popup opening view', { tabId, url })
       await chrome.windows.create({
@@ -933,14 +933,6 @@ async function getCurrentSite(): Promise<CurrentSite | null> {
     }
   } catch {
     return null
-  }
-}
-
-async function ensureContentScript(tabId: number) {
-  try {
-    await chrome.tabs.sendMessage(tabId, { type: 'PING' })
-  } catch {
-    await chrome.scripting.executeScript({ target: { tabId }, files: ['assets/content.js'] })
   }
 }
 

@@ -4,6 +4,8 @@
 
 本报告审查并记录“网页图片导出”第一阶段的最终实现，基线为当前 `main` 分支 `9bb8021` 之后的工作区变更。
 
+2026-07-14 审查后补充：P0/P1 修复已实施，详细逐项记录见 `docs/ai-reviews/image-export-phase-one-review.md`。下文测试和风险结论已同步到审查后的当前状态，Git diff 数字仍保留首次实施提交 `82e0ad7` 的历史统计。
+
 第一阶段只处理网页图片发现、选择与 ZIP 导出，不接入 GitHub、云盘、Native Messaging、macOS Helper 或 PhotoKit。工作区同时包含此前已经确认实施的 Reddit 评论上下文与翻译质量改进；该部分在本文 Git diff 摘要中单独列出，不计入图片导出功能范围。
 
 ## 2. 原需求
@@ -84,6 +86,8 @@ data-original / data-full / data-raw
 
 - 按最终选中图片的来源域调用 `chrome.permissions.request()`；
 - 最多 4 个并发请求，携带当前会话凭据，并依次尝试原图 URL 与 fallback URL；
+- fallback 保留来源和 `original/preview` 等级，明确缩略 URL 只能预览，不能成为 ZIP 成功结果；
+- 默认限制为最多 100 张、单图 32 MB、累计 192 MB、单请求 25 秒、整批 120 秒；
 - 不只信任响应 `Content-Type`，还检查 JPEG、PNG、GIF、WebP、AVIF、BMP 和 SVG 文件签名；
 - 文件名使用稳定序号、楼层号、原文件名和响应 MIME，并清理非法字符；
 - 使用 `fflate` 在扩展页面内生成 ZIP；
@@ -246,7 +250,7 @@ Could not establish connection. Receiving end does not exist.
 
 | 检查 | 结果 |
 | --- | --- |
-| `npm run test:image-export` | 14/14 通过 |
+| `npm run test:image-export` | 30/30 通过 |
 | `npm run test:quality` | 11/11 通过 |
 | `npm run typecheck` | 通过 |
 | `npm run build` | 通过，Vite 60 modules transformed |
@@ -278,7 +282,7 @@ Could not establish connection. Receiving end does not exist.
 4. 第一阶段不扫描 CSS `background-image`、Canvas、视频 poster；核心范围是 `<img>` 及其原图属性/链接。
 5. 通用网站只有 `src/currentSrc` 且没有显式原图证据时，无法绝对保证存在更高分辨率的隐藏原图。
 6. 30 秒扫描上限可能在极长、加载极慢的虚拟列表中返回 `completedFully: false`；UI 会明确提示页面可能尚未完全加载。
-7. ZIP 在扩展页面内存中一次性生成；尚未定义超大图片数量或总字节上限，极大页面可能造成内存压力。
+7. ZIP 仍在扩展页面内存中一次性生成，但已限制最多 100 张、单图 32 MB、累计下载 192 MB；达到门槛会在 `zipSync()` 前失败。边界以内仍可能出现下载字节、ZIP 字节和 Blob 同时驻留的峰值内存。
 8. 第一阶段没有跨会话导出记录，因此只保证单次候选列表和 ZIP 内不重复，不保证用户多次导出后文件系统中没有重复文件。
 9. 版本号仍为 `2.17.0`；本报告不擅自提升版本号。
 10. macOS 相册、Native Messaging、下载实际路径和 PhotoKit 权限均不属于第一阶段，尚未实现。
